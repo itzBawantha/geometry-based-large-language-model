@@ -165,6 +165,15 @@ struct Lexicon {
                 auto it = word_to_id.find(low);
                 if (it != word_to_id.end()) {
                     out.push_back({it->second, primary_pos[it->second]});
+                } else {
+                    bool all_dig = !low.empty();
+                    for (unsigned char dc : low) if (!std::isdigit(dc)) { all_dig = false; break; }
+                    if (all_dig) {
+                        // OOV multi-digit number (e.g. 299, 792, 458, 186, 300) -> Sphere-0 digit tokens!
+                        for (char d : low) {
+                            out.push_back({base_word_count + gllm::char_to_node_id(d), 9u});
+                        }
+                    }
                 }
             } else if (gllm::is_kept_punct(text[i])) {
                 uint32_t cid = gllm::char_to_node_id(text[i]);
@@ -509,7 +518,9 @@ int main(int argc, char** argv) {
 
             content_seq.clear();
             for (const auto& t : a_toks) {
-                if (t.wid < lex.base_word_count) content_seq.push_back(t.wid);
+                if (t.wid < lex.base_word_count || gllm::is_sphere0_digit_wid(t.wid, lex.base_word_count)) {
+                    content_seq.push_back(t.wid);
+                }
             }
             const size_t cn = content_seq.size();
             for (size_t i = 0; i < cn; ++i) {
@@ -574,7 +585,10 @@ int main(int argc, char** argv) {
 
             ua_all.clear();
             for (const auto& t : a_toks) {
-                if (t.wid < lex.base_word_count && aw_hits[t.wid] <= qa_count / 5u) ua_all.push_back(t.wid);
+                if ((t.wid < lex.base_word_count || gllm::is_sphere0_digit_wid(t.wid, lex.base_word_count)) &&
+                    aw_hits[t.wid] <= qa_count / 5u) {
+                    ua_all.push_back(t.wid);
+                }
             }
             std::sort(ua_all.begin(), ua_all.end());
             ua_all.erase(std::unique(ua_all.begin(), ua_all.end()), ua_all.end());

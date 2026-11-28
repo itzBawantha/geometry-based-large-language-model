@@ -74,7 +74,8 @@ public:
     static constexpr uint32_t kTriEmptySent = 0xFFFFFFFDu;
     static constexpr uint32_t kMaxTouched   = 262144u;
     static constexpr uint32_t kMaxFinished  = 1024u;
-    static constexpr uint32_t kBasinSize    = 256u;
+    static constexpr uint32_t kBasinSize      = 256u;
+    static constexpr uint32_t kTotalStateSlot = 512u; // Tier 1 (0..255) + Tier 2 Follow-Up (256..511)!
 
     uint32_t tri_hash_size = 1u << 20, tri_hash_mask = (1u << 20) - 1u;
     uint32_t quad_hash_size = 0,       quad_hash_mask = 0;
@@ -82,6 +83,7 @@ public:
 
     CUmodule   mod = nullptr;
     CUfunction fn_pour = nullptr, fn_qp_pour = nullptr, fn_collect = nullptr, fn_basin = nullptr;
+    CUfunction fn_followup = nullptr;
     CUfunction fn_init_beams = nullptr, fn_expand = nullptr, fn_prune = nullptr;
     CUfunction fn_update_state = nullptr, fn_finalize = nullptr, fn_clear = nullptr;
     CUevent    ev_s = nullptr, ev_e = nullptr;
@@ -103,6 +105,8 @@ public:
     CUdeviceptr d_acc_mask = 0, d_start_energy = 0;
     CUdeviceptr d_kfield = 0, d_kf_early = 0, d_kf_mid = 0, d_kf_late = 0;
     CUdeviceptr d_concept_mask = 0, d_wid_to_slot = 0;
+    CUdeviceptr d_followup_acc = 0, d_followup_touched = 0, d_followup_tcnt = 0;
+    CUdeviceptr d_followup_wids = 0, d_followup_cnt = 0;
     CUdeviceptr d_gstate_a = 0, d_gstate_b = 0;
     CUdeviceptr d_qsat_a = 0,   d_qsat_b = 0;
     CUdeviceptr d_beam_parent = 0;
@@ -155,6 +159,7 @@ public:
         CU_CHECK(cuModuleGetFunction(&fn_qp_pour,      mod, "gpu_bayes_qpair_pour"));
         CU_CHECK(cuModuleGetFunction(&fn_collect,      mod, "gpu_collect_active"));
         CU_CHECK(cuModuleGetFunction(&fn_basin,        mod, "gpu_select_global_basin"));
+        CU_CHECK(cuModuleGetFunction(&fn_followup,     mod, "gpu_expand_followup_basin"));
         CU_CHECK(cuModuleGetFunction(&fn_init_beams,   mod, "gpu_init_beams"));
         CU_CHECK(cuModuleGetFunction(&fn_expand,       mod, "gpu_beam_expand_global"));
         CU_CHECK(cuModuleGetFunction(&fn_prune,        mod, "gpu_beam_prune_global"));
@@ -182,6 +187,8 @@ public:
         freep(d_acc_mask); freep(d_start_energy);
         freep(d_kfield); freep(d_kf_early); freep(d_kf_mid); freep(d_kf_late);
         freep(d_concept_mask); freep(d_wid_to_slot);
+        freep(d_followup_acc); freep(d_followup_touched); freep(d_followup_tcnt);
+        freep(d_followup_wids); freep(d_followup_cnt);
         freep(d_gstate_a); freep(d_gstate_b); freep(d_qsat_a); freep(d_qsat_b); freep(d_beam_parent);
         freep(d_touched); freep(d_touched_cnt); freep(d_touched_starts); freep(d_tstart_cnt);
         freep(d_top_concepts); freep(d_top_cnt);
@@ -337,10 +344,15 @@ public:
         alloc_zero(d_kf_late,      static_cast<size_t>(num_words) * 4);
         alloc_zero(d_concept_mask, static_cast<size_t>(num_words) * 4);
         alloc_fill(d_wid_to_slot,  static_cast<size_t>(num_words) * 4, 0xFFFFFFFFu);
+        alloc_zero(d_followup_acc,     static_cast<size_t>(num_words) * 4);
+        alloc_zero(d_followup_touched, 4096 * 4);
+        alloc_zero(d_followup_tcnt,    4);
+        alloc_zero(d_followup_wids,    kBasinSize * 4);
+        alloc_zero(d_followup_cnt,     4);
 
-        // Persistent Global State S_t[28][256] (28 KB each!) & Q_sat[28][24] (2.6 KB each!)
-        alloc_zero(d_gstate_a,    28 * kBasinSize * 4);
-        alloc_zero(d_gstate_b,    28 * kBasinSize * 4);
+        // Persistent Global State S_t[28][512] (56 KB each, Tier 1 + Tier 2!) & Q_sat[28][24]!
+        alloc_zero(d_gstate_a,    28 * kTotalStateSlot * 4);
+        alloc_zero(d_gstate_b,    28 * kTotalStateSlot * 4);
         alloc_zero(d_qsat_a,      28 * 24 * 4);
         alloc_zero(d_qsat_b,      28 * 24 * 4);
         alloc_zero(d_beam_parent, 28 * 4);
@@ -434,11 +446,13 @@ public:
 
         CU_CHECK(cuMemcpyHtoD_v2(d_q_wids, res.q_active_wids.data(), K * sizeof(uint32_t)));
         CU_CHECK(cuMemcpyHtoD_v2(d_log_vp, h_log_vp, sizeof(h_log_vp)));
-        CU_CHECK(cuMemsetD32_v2(d_touched_cnt, 0u, 1));
-        CU_CHECK(cuMemsetD32_v2(d_tstart_cnt,  0u, 1));
-        CU_CHECK(cuMemsetD32_v2(d_fin_cnt,     0u, 1));
-        CU_CHECK(cuMemsetD32_v2(d_gstate_a,    0u, 28 * kBasinSize));
-        CU_CHECK(cuMemsetD32_v2(d_qsat_a,      0u, 28 * 24));
+        CU_CHECK(cuMemsetD32_v2(d_touched_cnt,   0u, 1));
+        CU_CHECK(cuMemsetD32_v2(d_tstart_cnt,    0u, 1));
+        CU_CHECK(cuMemsetD32_v2(d_fin_cnt,       0u, 1));
+        CU_CHECK(cuMemsetD32_v2(d_followup_tcnt, 0u, 1));
+        CU_CHECK(cuMemsetD32_v2(d_followup_cnt,  0u, 1));
+        CU_CHECK(cuMemsetD32_v2(d_gstate_a,      0u, 28 * kTotalStateSlot));
+        CU_CHECK(cuMemsetD32_v2(d_qsat_a,        0u, 28 * 24));
 
         // 1. 3-Phase Q->A Bayes Pour on GPU!
         uint32_t nw = num_words;
@@ -465,11 +479,18 @@ public:
                           &d_touched, &d_touched_cnt, &max_t, &d_touched_starts, &d_tstart_cnt};
         CU_CHECK(cuLaunchKernel(fn_collect, (nw + 255u) / 256u, 1, 1, 256, 1, 1, 0, nullptr, a_coll, nullptr));
 
-        // 4. Strict Multi-Drop Intersection Basin (Top-256) + O(1) d_wid_to_slot map!
+        // 4. Strict Multi-Drop Intersection Basin (Tier 1: slots 0..255) + O(1) d_wid_to_slot!
         void* a_basin[] = {&d_touched, &d_touched_cnt, &max_t, &d_top_concepts, &d_top_cnt,
                            &d_acc_energy, &d_acc_early, &d_acc_mid, &d_acc_late,
                            &d_kfield, &d_kf_early, &d_kf_mid, &d_kf_late, &d_concept_mask, &d_wid_to_slot};
         CU_CHECK(cuLaunchKernel(fn_basin, 1, 1, 1, 256, 1, 1, 0, nullptr, a_basin, nullptr));
+
+        // 4b. Follow-Up Expansion Basin (Tier 2: slots 256..511 seeded from Top-16 Core via a2a_fwd!)
+        void* a_fup[] = {&d_top_concepts, &d_top_cnt, &nw,
+                         &d_a2a_off, &d_a2a_cnt, &d_a2a_invtot, &d_a2a_edges, &d_log_aw_hits,
+                         &d_wid_to_slot, &d_followup_acc, &d_followup_touched, &d_followup_tcnt,
+                         &d_followup_wids, &d_followup_cnt};
+        CU_CHECK(cuLaunchKernel(fn_followup, 1, 1, 1, 256, 1, 1, 0, nullptr, a_fup, nullptr));
 
         // 5. Parallel <BOS> + Concept Seed Beam Init
         uint32_t bcnt = bos_cnt;
@@ -494,7 +515,7 @@ public:
             float wsum = w_e + w_m + w_l;
             w_e = 3.0f * w_e / wsum; w_m = 3.0f * w_m / wsum; w_l = 3.0f * w_l / wsum;
 
-            void* a_exp[] = {&cur_b, &cur_n, &nw, &K, &w_e, &w_m, &w_l,
+            void* a_exp[] = {&cur_b, &cur_n, &nw, &base_w, &K, &w_e, &w_m, &w_l,
                              &d_bi_off, &d_bi_cnt, &d_bi_invtot, &d_bi_edges,
                              &d_tri_ht, &hmask, &d_tri_spans, &d_tri_edges,
                              &d_quad_ht, &qhmask, &d_quad_spans, &d_quad_edges,
@@ -523,10 +544,11 @@ public:
         void* a_fin[] = {&cur_b, &cur_n, &d_finished, &d_fin_cnt, &max_fin, &d_top_streams, &d_top_stream_cnt};
         CU_CHECK(cuLaunchKernel(fn_finalize, 1, 1, 1, 256, 1, 1, 0, nullptr, a_fin, nullptr));
 
-        // 8. Reset ONLY touched VRAM slots (including d_wid_to_slot -> 0xFFFFFFFF)!
+        // 8. Reset ONLY touched VRAM slots (including Tier 1 & Tier 2 d_wid_to_slot -> 0xFFFFFFFF)!
         void* a_clr[] = {&d_touched, &d_touched_cnt, &d_touched_starts, &d_tstart_cnt, &max_t,
                          &d_acc_energy, &d_acc_early, &d_acc_mid, &d_acc_late, &d_acc_mask,
-                         &d_kfield, &d_kf_early, &d_kf_mid, &d_kf_late, &d_concept_mask, &d_wid_to_slot, &d_start_energy};
+                         &d_kfield, &d_kf_early, &d_kf_mid, &d_kf_late, &d_concept_mask, &d_wid_to_slot, &d_start_energy,
+                         &d_followup_wids, &d_followup_cnt};
         CU_CHECK(cuLaunchKernel(fn_clear, (kMaxTouched + 255u) / 256u, 1, 1, 256, 1, 1, 0, nullptr, a_clr, nullptr));
 
         CU_CHECK(cuEventRecord(ev_e, nullptr));

@@ -68,12 +68,19 @@ inline bool is_kept_punct(char c) {
     }
 }
 
+inline bool is_sphere0_digit_wid(uint32_t wid, uint32_t base_words) {
+    return wid >= base_words + 16u && wid <= base_words + 25u;
+}
+
 // Appends the 96 Sphere-0 character token slots onto a loaded Lexicon so every
-// punctuation mark and newline has a canonical, in-bounds token ID (`base + cid`)!
+// punctuation mark, newline, and OOV numeric digit has a canonical in-bounds token ID (`base + cid`)!
 template <typename LexT>
 inline void append_sphere0_punct_tokens(LexT& lex) {
     lex.base_word_count = lex.num_words;
     lex.primary_pos.resize(lex.base_word_count + kNumCharNodes, 11u);
+    for (uint32_t d = 16u; d <= 25u; ++d) {
+        lex.primary_pos[lex.base_word_count + d] = 9u; // POS 9 = num ('0'..'9')
+    }
     if (!lex.pos_mask.empty()) lex.pos_mask.resize(lex.base_word_count + kNumCharNodes, 0u);
     if (!lex.id_to_word.empty()) {
         lex.id_to_word.resize(lex.base_word_count + kNumCharNodes);
@@ -84,45 +91,75 @@ inline void append_sphere0_punct_tokens(LexT& lex) {
     lex.num_words = lex.base_word_count + kNumCharNodes;
 }
 
-// Formats a raw sequence of generated word + punctuation token IDs into clean
-// natural typography (attaching periods/commas/closing parens, honoring newlines).
+// Formats a raw sequence of generated word + Sphere-0 digit/punctuation token IDs
+// into clean natural typography (gluing multi-digit numbers like 299,792,458 and 3.14,
+// attaching periods/commas/closing parens, honoring newlines).
 template <typename LexT>
 inline std::string format_tokens_natural(const std::vector<uint32_t>& wids, const LexT& lex) {
     std::string out;
     bool cap_next = true;
     bool no_space_before_next = true;
+    bool prev_was_digit = false;
+
+    auto starts_with_digit = [&](size_t idx) -> bool {
+        if (idx >= wids.size()) return false;
+        uint32_t nw = wids[idx];
+        if (nw >= lex.num_words) return false;
+        const std::string& nt = lex.id_to_word[nw];
+        return !nt.empty() && std::isdigit(static_cast<unsigned char>(nt[0]));
+    };
+
     for (size_t i = 0; i < wids.size(); ++i) {
         uint32_t w = wids[i];
         if (w >= lex.num_words) continue;
         const std::string& tok = lex.id_to_word[w];
         if (tok.empty()) continue;
 
-        bool is_punct = (w >= lex.base_word_count);
+        bool is_s0 = (w >= lex.base_word_count);
         char c0 = tok[0];
-        if (is_punct) {
+        if (is_s0 && std::isdigit(static_cast<unsigned char>(c0))) {
+            // Sphere-0 digit: glue directly to previous digit or decimal/comma inside a number!
+            if (!prev_was_digit && !no_space_before_next && !out.empty()) out.push_back(' ');
+            out.push_back(c0);
+            cap_next = false;
+            no_space_before_next = false;
+            prev_was_digit = true;
+        } else if (is_s0) {
+            bool num_sep = prev_was_digit && (c0 == ',' || c0 == '.') && starts_with_digit(i + 1);
             if (c0 == '\n') {
                 if (!out.empty() && out.back() != '\n') out.push_back('\n');
                 cap_next = true;
                 no_space_before_next = true;
+                prev_was_digit = false;
+            } else if (num_sep) {
+                out.push_back(c0);
+                no_space_before_next = true;
+                // Keep prev_was_digit = true so next digit glues with zero space (e.g. 299,792,458 or 3.14)!
             } else if (c0 == '.' || c0 == ',' || c0 == '?' || c0 == '!' ||
                        c0 == ':' || c0 == ';' || c0 == ')' || c0 == '%') {
                 out.push_back(c0);
                 if (c0 == '.' || c0 == '?' || c0 == '!') cap_next = true;
                 no_space_before_next = false;
+                prev_was_digit = false;
             } else if (c0 == '(' || c0 == '$') {
                 if (!no_space_before_next && !out.empty()) out.push_back(' ');
                 out.push_back(c0);
                 no_space_before_next = true;
+                prev_was_digit = false;
             } else if (c0 == '-' || c0 == '/') {
                 out.push_back(c0);
                 no_space_before_next = true;
+                prev_was_digit = false;
             } else {
                 if (!no_space_before_next && !out.empty()) out.push_back(' ');
                 out.push_back(c0);
                 no_space_before_next = false;
+                prev_was_digit = false;
             }
         } else {
-            if (!no_space_before_next && !out.empty()) out.push_back(' ');
+            bool all_dig = true;
+            for (unsigned char ch : tok) if (!std::isdigit(ch)) { all_dig = false; break; }
+            if (!(all_dig && prev_was_digit) && !no_space_before_next && !out.empty()) out.push_back(' ');
             std::string s = tok;
             if (cap_next && !s.empty()) {
                 s[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(s[0])));
@@ -130,6 +167,7 @@ inline std::string format_tokens_natural(const std::vector<uint32_t>& wids, cons
             }
             out += s;
             no_space_before_next = false;
+            prev_was_digit = !s.empty() && std::isdigit(static_cast<unsigned char>(s.back()));
         }
     }
     return out;
@@ -325,26 +363,43 @@ public:
                     step.pos_id  = lex.primary_pos[it->second];
                     step.resolved_word = low;
                     step.typo_fixed = false;
+                    out.push_back(std::move(step));
                 } else {
-                    uint32_t resolved = resolve_spelling_collision(low, lex);
-                    if (resolved != 0xFFFFFFFFu) {
-                        step.word_id = resolved;
-                        step.pos_id  = lex.primary_pos[resolved];
-                        step.resolved_word = lex.id_to_word[resolved];
-                        step.typo_fixed = true;
+                    bool all_dig = !low.empty();
+                    for (unsigned char c : low) if (!std::isdigit(c)) { all_dig = false; break; }
+                    if (all_dig && lex.base_word_count > 0 && lex.num_words >= lex.base_word_count + kNumCharNodes) {
+                        for (char d : low) {
+                            uint32_t cid = char_to_node_id(d);
+                            TokenInStep ds;
+                            ds.raw_chars.assign(1, d);
+                            ds.resolved_word = ds.raw_chars;
+                            ds.word_id = lex.base_word_count + cid;
+                            ds.pos_id  = 9u;
+                            ds.typo_fixed = false;
+                            ds.char_ids.push_back(cid);
+                            out.push_back(std::move(ds));
+                        }
                     } else {
-                        uint32_t h = 2166136261u;
-                        for (unsigned char c : low) { h ^= c; h *= 16777619u; }
-                        uint32_t base_n = lex.base_word_count ? lex.base_word_count : std::max(1u, lex.num_words);
-                        step.word_id = h % base_n;
-                        bool has_dig = false;
-                        for (unsigned char c : step.raw_chars) if (std::isdigit(c)) has_dig = true;
-                        step.pos_id = has_dig ? 9u : (std::isupper(static_cast<unsigned char>(step.raw_chars[0])) ? 4u : 0u);
-                        step.resolved_word = low;
-                        step.typo_fixed = false;
+                        uint32_t resolved = resolve_spelling_collision(low, lex);
+                        if (resolved != 0xFFFFFFFFu) {
+                            step.word_id = resolved;
+                            step.pos_id  = lex.primary_pos[resolved];
+                            step.resolved_word = lex.id_to_word[resolved];
+                            step.typo_fixed = true;
+                        } else {
+                            uint32_t h = 2166136261u;
+                            for (unsigned char c : low) { h ^= c; h *= 16777619u; }
+                            uint32_t base_n = lex.base_word_count ? lex.base_word_count : std::max(1u, lex.num_words);
+                            step.word_id = h % base_n;
+                            bool has_dig = false;
+                            for (unsigned char c : step.raw_chars) if (std::isdigit(c)) has_dig = true;
+                            step.pos_id = has_dig ? 9u : (std::isupper(static_cast<unsigned char>(step.raw_chars[0])) ? 4u : 0u);
+                            step.resolved_word = low;
+                            step.typo_fixed = false;
+                        }
+                        out.push_back(std::move(step));
                     }
                 }
-                out.push_back(std::move(step));
             } else if (is_kept_punct(raw_text[i]) && lex.base_word_count > 0 && lex.num_words >= lex.base_word_count + kNumCharNodes) {
                 char pc = raw_text[i++];
                 uint32_t cid = char_to_node_id(pc);
