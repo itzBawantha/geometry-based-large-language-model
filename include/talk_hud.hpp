@@ -88,6 +88,9 @@ struct TalkHudState {
     uint32_t chars_emitted     = 0;
     uint32_t chars_total       = 0;
     bool     generative_mode   = false;
+    bool     gen_on_gpu        = false;
+    float    gen_gpu_ms        = 0.0f;
+    float    gen_vram_mb       = 0.0f;
     std::string token_note;       // e.g. typo auto-resolved via Token Sponge!
     std::string top_concepts_str; // Top glowing Sphere-4 concepts (0 stored strings!)
     float    cuda_ms           = 0.0f;
@@ -221,10 +224,12 @@ public:
 
         // Title Banner (5-Sphere Dual-Sponge Architecture!)
         fill_rect(0, 0, kPanelW - 1, 44, 14, 24, 46, 255);
-        draw_text(16, 8, st.generative_mode ? "GLLM 5-SPHERE GEN" : "GLLM 5-SPHERE TALK", 110, 228, 255, 2);
+        draw_text(16, 8, st.generative_mode ? (st.gen_on_gpu ? "GLLM 5-SPHERE GPU" : "GLLM 5-SPHERE GEN") : "GLLM 5-SPHERE TALK", 110, 228, 255, 2);
         draw_text(16, 28,
                   st.generative_mode
-                      ? "PHASE 2: ZERO TEXT BLOBS | PURE GEOMETRIC SYNTHESIS"
+                      ? (st.gen_on_gpu
+                             ? "100% GPU CUDA PTX | 0 TEXT BLOBS | PURE SYNTHESIS"
+                             : "PHASE 2: ZERO TEXT BLOBS | PURE GEOMETRIC SYNTHESIS")
                       : "0:CHARS(1.24)<->TOK<->1:WORDS->2:POS->3:SYN->4:CORE",
                   st.generative_mode ? 110 : 142,
                   st.generative_mode ? 255 : 220,
@@ -238,10 +243,14 @@ public:
                       st.total_dict_words,
                       static_cast<unsigned long long>(st.token_tunnels / 1000ULL));
         draw_text(22, 57, buf, 165, 232, 255);
-        std::snprintf(buf, sizeof(buf), "4.CORE: 128^3 | %u carved | CUDA %.2fms | %.0fFPS",
+        std::snprintf(buf, sizeof(buf), "4.CORE: 128^3 | %u carved | VIZ %.2fms | %.0fFPS",
                       st.carved_voxels, st.cuda_ms, st.fps);
         draw_text(22, 71, buf, 255, 204, 115);
-        if (st.generative_mode) {
+        if (st.generative_mode && st.gen_on_gpu) {
+            std::snprintf(buf, sizeof(buf), "GPU GEN: %.2fms | %.0fMB VRAM | 0 STORED STRINGS",
+                          st.gen_gpu_ms, st.gen_vram_mb);
+            draw_text(22, 85, buf, 110, 255, 195);
+        } else if (st.generative_mode) {
             std::snprintf(buf, sizeof(buf), "STORED STRINGS: 0 (0 B) | %u QAs -> PURE CHANNELS",
                           st.qa_processed);
             draw_text(22, 85, buf, 110, 255, 195);

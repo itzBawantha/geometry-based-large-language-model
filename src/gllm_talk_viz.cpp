@@ -22,6 +22,7 @@
 #include "../include/talk_hud.hpp"
 #include "../include/token_sponge.hpp"
 #include "../include/gen_sponge.hpp"
+#include "../include/gen_sponge_gpu.hpp"
 
 #include <SDL2/SDL.h>
 #define GL_GLEXT_PROTOTYPES
@@ -604,6 +605,8 @@ struct FluidWaveSim {
     std::string pos_valve_label;
     std::string token_note;
     std::string top_concepts_str;
+    bool  gen_on_gpu = false;
+    float gen_gpu_ms = 0.0f;
     std::vector<uint32_t> q_content_wids;
     std::vector<uint8_t>  q_content_pos;
 
@@ -655,10 +658,11 @@ public:
 
     std::vector<float> h_porosity;
     std::vector<Vec3>  h_flow;
-    gllm::TokenSponge      token_sponge;
-    gllm::GenerativeSponge gen_sponge;
-    bool                   generative_mode = false;
-    SyntacticSphere        syntax;
+    gllm::TokenSponge         token_sponge;
+    gllm::GenerativeSponge    gen_sponge;
+    gllm::GpuGenerativeEngine gpu_gen;
+    bool                      generative_mode = false;
+    SyntacticSphere           syntax;
 
     const gllm::TokenSponge& active_token_sponge() const {
         return generative_mode ? gen_sponge.token_sponge : token_sponge;
@@ -701,6 +705,7 @@ public:
         log_hits.clear(); acc_ml.clear(); acc_mask.clear(); touched_aids.clear();
         token_sponge.clear();
         gen_sponge.clear();
+        gpu_gen.free_vram();
         generative_mode = false;
         syntax = SyntacticSphere{};
         qa_indexed = 0;
@@ -722,6 +727,8 @@ public:
             syntax.total_transitions = gen_sponge.total_transitions;
             std::memcpy(syntax.pos_to_syn, gen_sponge.pos_to_syn, sizeof(syntax.pos_to_syn));
             std::memcpy(syntax.syn_flow, gen_sponge.syn_flow, sizeof(syntax.syn_flow));
+            // Upload entire 89.65 MB generative sponge to RTX A3000 VRAM for 100% GPU inference!
+            gpu_gen.upload_from(gen_sponge, lex);
             return true;
         }
         if (std::memcmp(magic, "GSPG", 4) != 0) return false;
@@ -1043,9 +1050,19 @@ public:
 
         // =====================================================================
         // PHASE 2: ZERO-TEXT-BLOB PURE GENERATIVE 5-SPHERE SYNTHESIS (`GGEN`)!
+        //   Runs 100% ON GPU via CUDA PTX (`gpu_gen`) when VRAM uploaded!
         // =====================================================================
         if (generative_mode && gen_sponge.loaded()) {
-            auto gres = gen_sponge.generate(lex, q_text);
+            gllm::GenWaveResult gres;
+            if (gpu_gen.ready) {
+                gres = gpu_gen.generate_gpu(gen_sponge, lex, q_text);
+                sim.gen_on_gpu = true;
+                sim.gen_gpu_ms = gpu_gen.last_gpu_ms;
+            } else {
+                gres = gen_sponge.generate(lex, q_text);
+                sim.gen_on_gpu = false;
+                sim.gen_gpu_ms = 0.0f;
+            }
             if (gres.enc_tokens.empty() || gres.streams.empty()) return sim;
 
             sim.pos_valve_label = gres.pos_valve_label;
@@ -1750,6 +1767,9 @@ int main(int argc, char** argv) {
         hst.token_note        = fluid_sim.token_note;
         hst.top_concepts_str  = fluid_sim.top_concepts_str;
         hst.generative_mode   = sponge.generative_mode;
+        hst.gen_on_gpu        = fluid_sim.gen_on_gpu || sponge.gpu_gen.ready;
+        hst.gen_gpu_ms        = fluid_sim.gen_gpu_ms;
+        hst.gen_vram_mb       = static_cast<float>(sponge.gpu_gen.vram_bytes) / (1024.0f * 1024.0f);
         hst.wave_step         = 0;
         hst.wave_max_steps    = fluid_sim.max_steps;
         hst.candidates        = fluid_sim.candidates;
@@ -1827,6 +1847,8 @@ int main(int argc, char** argv) {
     auto index_all_data = [&]() {
         if (!sponge_path.empty() && sponge.load_sponge_bin(sponge_path, lex)) {
             hst.generative_mode = sponge.generative_mode;
+            hst.gen_on_gpu      = sponge.gpu_gen.ready;
+            hst.gen_vram_mb     = static_cast<float>(sponge.gpu_gen.vram_bytes) / (1024.0f * 1024.0f);
             hst.qa_processed    = sponge.qa_indexed;
             hst.total_qa_pairs  = sponge.qa_indexed;
             hst.total_syn_sents = sponge.syntax.qa_trained;

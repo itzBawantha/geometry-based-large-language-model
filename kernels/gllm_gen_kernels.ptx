@@ -1,0 +1,1356 @@
+// =============================================================================
+// CUDA PTX Kernels for 100% GPU-Native Phase 2 Generative 5-Sphere Engine
+// Target: sm_52+ (JIT-compiled by NVIDIA CUDA Driver via libcuda.so, no nvcc)
+//
+// Kernels:
+//   1. gpu_bayes_concept_pour  : Parallel Sphere-4 Bayes multi-drop collision
+//                                over q2a_edges & q2s_edges across 1.36M words!
+//   2. gpu_collect_active      : Compacts all touched words (acc_mask != 0)
+//                                with exact Bayes log-posterior score
+//   3. gpu_select_top48_kfield : Exact parallel 48-round argmax over touched
+//                                words -> Top-48 Sphere-4 concepts + d_kfield!
+//   4. gpu_init_beams          : Parallel <BOS> + Top-16 concept start ranking
+//                                -> Top-20 initial GpuBeams on GPU!
+//   5. gpu_beam_expand_step    : 28 parallel CTAs (1/beam) probe GPU open-addr
+//                                trigram hash + bigram CSR in shared memory,
+//                                score next words + emit <EOS> to d_finished!
+//   6. gpu_beam_prune_step     : Exact parallel 28-round argmax over step cands
+//                                -> next 28 GpuBeams in VRAM!
+//   7. gpu_finalize_streams    : Appends active beams & selects Top-32 finished
+//                                streams on GPU!
+//   8. gpu_clear_touched       : Microsecond reset of only touched VRAM entries
+// =============================================================================
+
+.version 7.0
+.target sm_52
+.address_size 64
+
+// -----------------------------------------------------------------------------
+// Kernel 1: gpu_bayes_concept_pour
+//   Grid: (K_qwords, 1, 1) -- 1 block per question word, 256 threads/block!
+//   Each block pours all q2a_edges AND q2s_edges of its question word in parallel,
+//   accumulating exact Bayes LLR via atomicAdd(float) + atomicOr(source_bit).
+// -----------------------------------------------------------------------------
+.visible .entry gpu_bayes_concept_pour(
+    .param .u64 p_q_wids,        // uint32[K]
+    .param .u32 p_K,
+    .param .u32 p_num_words,
+    .param .u64 p_q2a_off,       // uint32[N]
+    .param .u64 p_q2a_cnt,       // uint32[N]
+    .param .u64 p_q2a_invpq,     // float[N] = log(N_qa / total_count)
+    .param .u64 p_q2a_edges,     // uint2[E_q2a] {target_wid, count}
+    .param .u64 p_q2s_off,       // uint32[N]
+    .param .u64 p_q2s_cnt,       // uint32[N]
+    .param .u64 p_q2s_invps,     // float[N] = log(N_qa / total_count)
+    .param .u64 p_q2s_edges,     // uint2[E_q2s] {target_wid, count}
+    .param .u64 p_log_aw_hits,   // float[N] (< -0.5 if aw_hits == 0)
+    .param .u64 p_acc_energy,    // float[N]
+    .param .u64 p_acc_mask,      // uint32[N]
+    .param .u64 p_start_energy   // float[N]
+)
+{
+    .reg .pred %p<8>;
+    .reg .u32  %r<20>;
+    .reg .u64  %rd<22>;
+    .reg .f32  %f<12>;
+
+    ld.param.u64 %rd0,  [p_q_wids];
+    ld.param.u32 %r0,   [p_K];
+    ld.param.u32 %r1,   [p_num_words];
+    ld.param.u64 %rd1,  [p_q2a_off];
+    ld.param.u64 %rd2,  [p_q2a_cnt];
+    ld.param.u64 %rd3,  [p_q2a_invpq];
+    ld.param.u64 %rd4,  [p_q2a_edges];
+    ld.param.u64 %rd5,  [p_q2s_off];
+    ld.param.u64 %rd6,  [p_q2s_cnt];
+    ld.param.u64 %rd7,  [p_q2s_invps];
+    ld.param.u64 %rd8,  [p_q2s_edges];
+    ld.param.u64 %rd9,  [p_log_aw_hits];
+    ld.param.u64 %rd10, [p_acc_energy];
+    ld.param.u64 %rd11, [p_acc_mask];
+    ld.param.u64 %rd12, [p_start_energy];
+
+    mov.u32 %r2, %ctaid.x;              // k
+    setp.ge.u32 %p0, %r2, %r0;
+    @%p0 bra POUR_DONE;
+
+    mov.u32 %r3, %tid.x;
+    mov.u32 %r4, %ntid.x;
+
+    // Load qw = q_wids[k]
+    cvt.u64.u32 %rd13, %r2;
+    shl.b64     %rd13, %rd13, 2;
+    add.u64     %rd14, %rd0, %rd13;
+    ld.global.u32 %r5, [%rd14];         // qw
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra POUR_DONE;
+
+    // bit = 1 << min(k, 31)
+    min.u32 %r6, %r2, 31;
+    mov.u32 %r7, 1;
+    shl.b32 %r7, %r7, %r6;              // bit
+
+    // ---- 1. Pour q2a_edges[qw] ----
+    cvt.u64.u32 %rd15, %r5;
+    shl.b64     %rd15, %rd15, 2;
+    add.u64 %rd16, %rd1, %rd15; ld.global.u32 %r8, [%rd16];  // off
+    add.u64 %rd16, %rd2, %rd15; ld.global.u32 %r9, [%rd16];  // cnt
+    add.u64 %rd16, %rd3, %rd15; ld.global.f32 %f0, [%rd16];  // log_inv_pq
+
+    mov.u32 %r10, %r3;                  // i = tid
+Q2A_LOOP:
+    setp.ge.u32 %p2, %r10, %r9;
+    @%p2 bra DO_Q2S;
+
+    add.u32 %r11, %r8, %r10;
+    cvt.u64.u32 %rd17, %r11;
+    shl.b64     %rd17, %rd17, 3;        // * 8 bytes
+    add.u64     %rd17, %rd4, %rd17;
+    ld.global.v2.u32 {%r12, %r13}, [%rd17]; // aw, count
+
+    setp.ge.u32 %p3, %r12, %r1;
+    @%p3 bra Q2A_NEXT;
+
+    cvt.u64.u32 %rd18, %r12;
+    shl.b64     %rd18, %rd18, 2;
+    add.u64     %rd19, %rd9, %rd18;
+    ld.global.f32 %f1, [%rd19];         // log_aw_hits[aw]
+    setp.lt.f32 %p4, %f1, -0.5;         // aw_hits == 0 sentinel
+    @%p4 bra Q2A_NEXT;
+
+    cvt.rn.f32.u32 %f2, %r13;
+    lg2.approx.f32 %f3, %f2;
+    mul.f32        %f3, %f3, 0.69314718; // ln(count)
+    add.f32        %f4, %f3, %f0;
+    sub.f32        %f4, %f4, %f1;        // llr = ln(c) + log_inv_pq - log_aw_hits
+    setp.le.f32 %p5, %f4, 0.0;
+    @%p5 bra Q2A_NEXT;
+
+    add.u64 %rd20, %rd10, %rd18;
+    add.u64 %rd21, %rd11, %rd18;
+    atom.global.add.f32 %f5, [%rd20], %f4;
+    atom.global.or.b32  %r14, [%rd21], %r7;
+
+Q2A_NEXT:
+    add.u32 %r10, %r10, %r4;
+    bra Q2A_LOOP;
+
+    // ---- 2. Pour q2s_edges[qw] ----
+DO_Q2S:
+    add.u64 %rd16, %rd5, %rd15; ld.global.u32 %r8, [%rd16];  // off
+    add.u64 %rd16, %rd6, %rd15; ld.global.u32 %r9, [%rd16];  // cnt
+    add.u64 %rd16, %rd7, %rd15; ld.global.f32 %f0, [%rd16];  // log_inv_ps
+
+    mov.u32 %r10, %r3;
+Q2S_LOOP:
+    setp.ge.u32 %p2, %r10, %r9;
+    @%p2 bra POUR_DONE;
+
+    add.u32 %r11, %r8, %r10;
+    cvt.u64.u32 %rd17, %r11;
+    shl.b64     %rd17, %rd17, 3;
+    add.u64     %rd17, %rd8, %rd17;
+    ld.global.v2.u32 {%r12, %r13}, [%rd17]; // sw, count
+
+    setp.ge.u32 %p3, %r12, %r1;
+    @%p3 bra Q2S_NEXT;
+
+    cvt.u64.u32 %rd18, %r12;
+    shl.b64     %rd18, %rd18, 2;
+    add.u64     %rd19, %rd9, %rd18;
+    ld.global.f32 %f1, [%rd19];
+    setp.lt.f32 %p4, %f1, -0.5;
+    @%p4 bra Q2S_NEXT;
+
+    cvt.rn.f32.u32 %f2, %r13;
+    lg2.approx.f32 %f3, %f2;
+    mul.f32        %f3, %f3, 0.69314718;
+    add.f32        %f4, %f3, %f0;
+    sub.f32        %f4, %f4, %f1;
+    setp.le.f32 %p5, %f4, 0.0;
+    @%p5 bra Q2S_NEXT;
+
+    add.u64 %rd20, %rd12, %rd18;
+    atom.global.add.f32 %f5, [%rd20], %f4;
+
+Q2S_NEXT:
+    add.u32 %r10, %r10, %r4;
+    bra Q2S_LOOP;
+
+POUR_DONE:
+    ret;
+}
+
+// -----------------------------------------------------------------------------
+// Kernel 2: gpu_collect_active
+//   Grid: ((N_WORDS + 255) / 256, 1, 1), Block: 256
+//   Compacts every word with acc_mask != 0 into d_touched[idx] = {wid, post, drops, mask}
+//   and records start_energy words into d_touched_starts so cleanup is O(touched)!
+// -----------------------------------------------------------------------------
+.visible .entry gpu_collect_active(
+    .param .u32 p_num_words,
+    .param .f32 p_log_N,
+    .param .u64 p_log_aw_hits,
+    .param .u64 p_acc_energy,
+    .param .u64 p_acc_mask,
+    .param .u64 p_start_energy,
+    .param .u64 p_touched,         // GpuConcept[max_touched] (16 bytes each)
+    .param .u64 p_touched_cnt,     // uint32[1]
+    .param .u32 p_max_touched,
+    .param .u64 p_touched_starts,  // uint32[max_touched]
+    .param .u64 p_tstart_cnt       // uint32[1]
+)
+{
+    .reg .pred %p<6>;
+    .reg .u32  %r<12>;
+    .reg .u64  %rd<16>;
+    .reg .f32  %f<6>;
+
+    ld.param.u32 %r0,  [p_num_words];
+    ld.param.f32 %f0,  [p_log_N];
+    ld.param.u64 %rd0, [p_log_aw_hits];
+    ld.param.u64 %rd1, [p_acc_energy];
+    ld.param.u64 %rd2, [p_acc_mask];
+    ld.param.u64 %rd3, [p_start_energy];
+    ld.param.u64 %rd4, [p_touched];
+    ld.param.u64 %rd5, [p_touched_cnt];
+    ld.param.u32 %r1,  [p_max_touched];
+    ld.param.u64 %rd6, [p_touched_starts];
+    ld.param.u64 %rd7, [p_tstart_cnt];
+
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r5, %r2, %r3, %r4;      // wid
+    setp.ge.u32 %p0, %r5, %r0;
+    @%p0 bra COLL_DONE;
+
+    cvt.u64.u32 %rd8, %r5;
+    shl.b64     %rd8, %rd8, 2;
+
+    // Track touched start_energy for fast reset later
+    add.u64 %rd9, %rd3, %rd8;
+    ld.global.f32 %f1, [%rd9];
+    setp.gt.f32 %p1, %f1, 0.0;
+    @!%p1 bra CHK_MASK;
+    atom.global.add.u32 %r6, [%rd7], 1;
+    setp.ge.u32 %p2, %r6, %r1;
+    @%p2 bra CHK_MASK;
+    cvt.u64.u32 %rd10, %r6;
+    shl.b64     %rd10, %rd10, 2;
+    add.u64     %rd10, %rd6, %rd10;
+    st.global.u32 [%rd10], %r5;
+
+CHK_MASK:
+    add.u64 %rd11, %rd2, %rd8;
+    ld.global.u32 %r7, [%rd11];         // mask
+    setp.eq.u32 %p3, %r7, 0;
+    @%p3 bra COLL_DONE;
+
+    add.u64 %rd12, %rd1, %rd8;
+    ld.global.f32 %f2, [%rd12];         // acc_energy
+    add.u64 %rd13, %rd0, %rd8;
+    ld.global.f32 %f3, [%rd13];         // log_aw_hits
+
+    sub.f32 %f4, %f3, %f0;
+    add.f32 %f4, %f4, %f2;              // post = (log_aw_hits - log_N) + acc_energy
+    popc.b32 %r8, %r7;                  // drops
+
+    atom.global.add.u32 %r9, [%rd5], 1;
+    setp.ge.u32 %p4, %r9, %r1;
+    @%p4 bra COLL_DONE;
+
+    cvt.u64.u32 %rd14, %r9;
+    shl.b64     %rd14, %rd14, 4;        // * 16 bytes
+    add.u64     %rd15, %rd4, %rd14;
+    st.global.u32 [%rd15],      %r5;    // wid
+    st.global.f32 [%rd15 + 4],  %f4;    // post
+    st.global.u32 [%rd15 + 8],  %r8;    // drops
+    st.global.u32 [%rd15 + 12], %r7;    // mask
+
+COLL_DONE:
+    ret;
+}
+
+// -----------------------------------------------------------------------------
+// Kernel 3: gpu_select_top48_kfield
+//   Grid: (1, 1, 1), Block: 256
+//   Runs exact parallel 48-round argmax over d_touched[0..cnt-1], writes
+//   d_top_concepts[0..keep-1], and populates d_kfield[wid] = max(0, e-floor)+0.5
+//   AND d_concept_mask[wid] = mask directly in GPU VRAM!
+// -----------------------------------------------------------------------------
+.visible .entry gpu_select_top48_kfield(
+    .param .u64 p_touched,        // GpuConcept[cnt]
+    .param .u64 p_touched_cnt,    // uint32[1]
+    .param .u32 p_max_touched,
+    .param .u64 p_top_concepts,   // GpuConcept[48]
+    .param .u64 p_top_cnt,        // uint32[1]
+    .param .u64 p_kfield,         // float[N]
+    .param .u64 p_concept_mask    // uint32[N]
+)
+{
+    .shared .align 4 .f32 sh_val[256];
+    .shared .align 4 .u32 sh_idx[256];
+
+    .reg .pred %p<8>;
+    .reg .u32  %r<20>;
+    .reg .u64  %rd<20>;
+    .reg .f32  %f<10>;
+
+    ld.param.u64 %rd0, [p_touched];
+    ld.param.u64 %rd1, [p_touched_cnt];
+    ld.param.u32 %r0,  [p_max_touched];
+    ld.param.u64 %rd2, [p_top_concepts];
+    ld.param.u64 %rd3, [p_top_cnt];
+    ld.param.u64 %rd4, [p_kfield];
+    ld.param.u64 %rd5, [p_concept_mask];
+
+    mov.u32 %r1, %tid.x;
+    ld.global.u32 %r2, [%rd1];          // raw touched_cnt
+    min.u32 %r2, %r2, %r0;              // cnt = min(raw, max_touched)
+    min.u32 %r3, %r2, 48;               // keep = min(cnt, 48)
+
+    setp.eq.u32 %p0, %r1, 0;
+    @%p0 st.global.u32 [%rd3], %r3;
+    setp.eq.u32 %p1, %r3, 0;
+    @%p1 bra TOP48_DONE;
+
+    mov.u64 %rd6, sh_val;
+    mov.u64 %rd7, sh_idx;
+
+    mov.u32 %r4, 0;                     // round = 0
+ROUND_LOOP:
+    setp.ge.u32 %p2, %r4, %r3;
+    @%p2 bra BUILD_KFIELD;
+
+    mov.f32 %f0, -1.0e30;               // local best_val
+    mov.u32 %r5, 0xFFFFFFFF;            // local best_idx
+    mov.u32 %r6, %r1;                   // i = tid
+SCAN_LOOP:
+    setp.ge.u32 %p3, %r6, %r2;
+    @%p3 bra SCAN_END;
+    cvt.u64.u32 %rd8, %r6;
+    shl.b64     %rd8, %rd8, 4;
+    add.u64     %rd8, %rd0, %rd8;
+    ld.global.f32 %f1, [%rd8 + 4];      // energy
+    setp.gt.f32 %p4, %f1, %f0;
+    selp.f32 %f0, %f1, %f0, %p4;
+    selp.u32 %r5, %r6, %r5, %p4;
+    add.u32 %r6, %r6, 256;
+    bra SCAN_LOOP;
+
+SCAN_END:
+    cvt.u64.u32 %rd9, %r1;
+    shl.b64     %rd9, %rd9, 2;
+    add.u64 %rd10, %rd6, %rd9; st.shared.f32 [%rd10], %f0;
+    add.u64 %rd11, %rd7, %rd9; st.shared.u32 [%rd11], %r5;
+    bar.sync 0;
+
+    // Parallel shared-memory argmax tree reduction (128 -> 1)
+    mov.u32 %r7, 128;
+RED_LOOP:
+    setp.eq.u32 %p5, %r7, 0;
+    @%p5 bra RED_END;
+    setp.lt.u32 %p6, %r1, %r7;
+    @!%p6 bra RED_SYNC;
+    add.u32 %r8, %r1, %r7;
+    cvt.u64.u32 %rd12, %r8; shl.b64 %rd12, %rd12, 2;
+    add.u64 %rd13, %rd6, %rd12; ld.shared.f32 %f2, [%rd13];
+    add.u64 %rd14, %rd7, %rd12; ld.shared.u32 %r9, [%rd14];
+    ld.shared.f32 %f3, [%rd10];
+    setp.gt.f32 %p7, %f2, %f3;
+    @!%p7 bra RED_SYNC;
+    st.shared.f32 [%rd10], %f2;
+    st.shared.u32 [%rd11], %r9;
+RED_SYNC:
+    bar.sync 0;
+    shr.u32 %r7, %r7, 1;
+    bra RED_LOOP;
+
+RED_END:
+    setp.eq.u32 %p0, %r1, 0;
+    @!%p0 bra NEXT_ROUND;
+    ld.shared.u32 %r10, [%rd7];         // winning index
+    setp.eq.u32 %p6, %r10, 0xFFFFFFFF;
+    @%p6 bra NEXT_ROUND;
+
+    cvt.u64.u32 %rd15, %r10; shl.b64 %rd15, %rd15, 4; add.u64 %rd15, %rd0, %rd15;
+    ld.global.u32 %r11, [%rd15];
+    ld.global.f32 %f4,  [%rd15 + 4];
+    ld.global.u32 %r12, [%rd15 + 8];
+    ld.global.u32 %r13, [%rd15 + 12];
+
+    // Write to d_top_concepts[round]
+    cvt.u64.u32 %rd16, %r4; shl.b64 %rd16, %rd16, 4; add.u64 %rd16, %rd2, %rd16;
+    st.global.u32 [%rd16],      %r11;
+    st.global.f32 [%rd16 + 4],  %f4;
+    st.global.u32 [%rd16 + 8],  %r12;
+    st.global.u32 [%rd16 + 12], %r13;
+
+    // Mark consumed in d_touched
+    mov.f32 %f5, -2.0e30;
+    st.global.f32 [%rd15 + 4], %f5;
+
+NEXT_ROUND:
+    bar.sync 0;
+    add.u32 %r4, %r4, 1;
+    bra ROUND_LOOP;
+
+BUILD_KFIELD:
+    // Thread 0..keep-1 writes d_kfield[wid] = max(0, e - floor_e) + 0.5 & d_concept_mask[wid] = mask
+    setp.ge.u32 %p0, %r1, %r3;
+    @%p0 bra TOP48_DONE;
+    sub.u32 %r14, %r3, 1;
+    cvt.u64.u32 %rd17, %r14; shl.b64 %rd17, %rd17, 4; add.u64 %rd17, %rd2, %rd17;
+    ld.global.f32 %f6, [%rd17 + 4];     // floor_e
+
+    cvt.u64.u32 %rd18, %r1; shl.b64 %rd18, %rd18, 4; add.u64 %rd18, %rd2, %rd18;
+    ld.global.u32 %r15, [%rd18];        // wid
+    ld.global.f32 %f7,  [%rd18 + 4];    // e
+    ld.global.u32 %r16, [%rd18 + 12];   // mask
+
+    sub.f32 %f8, %f7, %f6;
+    max.f32 %f8, %f8, 0.0;
+    add.f32 %f8, %f8, 0.5;              // kfield[wid]
+
+    cvt.u64.u32 %rd19, %r15; shl.b64 %rd19, %rd19, 2;
+    add.u64 %rd17, %rd4, %rd19; st.global.f32 [%rd17], %f8;
+    add.u64 %rd18, %rd5, %rd19; st.global.u32 [%rd18], %r16;
+
+TOP48_DONE:
+    ret;
+}
+
+// -----------------------------------------------------------------------------
+// Kernel 4: gpu_init_beams
+//   Grid: (1, 1, 1), Block: 256
+//   Scores all <BOS> -> sw edges + top-16 Sphere-4 concepts in parallel, then
+//   runs 20-round parallel unique argmax to write d_beams_a[0..num_beams-1]!
+// -----------------------------------------------------------------------------
+.visible .entry gpu_init_beams(
+    .param .u64 p_bos_edges,      // uint2[bos_cnt]
+    .param .u32 p_bos_cnt,
+    .param .f32 p_bos_invtot,     // 1.0f / bos_total
+    .param .u32 p_num_words,
+    .param .u64 p_top_concepts,   // GpuConcept[48]
+    .param .u64 p_top_cnt,        // uint32[1]
+    .param .u64 p_kfield,         // float[N]
+    .param .u64 p_start_energy,   // float[N]
+    .param .u64 p_acc_mask,       // uint32[N]
+    .param .u64 p_primary_pos,    // uint8[N]
+    .param .u64 p_log_vp,         // float[12] = log(max(1e-5, vp[p]))
+    .param .u64 p_beams_out,      // GpuBeam[28] (128 bytes each)
+    .param .u64 p_num_beams_out,  // uint32[1]
+    .param .u64 p_start_scores,   // float[bos_cnt + 16] scratch
+    .param .u64 p_start_wids      // uint32[bos_cnt + 16] scratch
+)
+{
+    .shared .align 4 .f32 sh_val[256];
+    .shared .align 4 .u32 sh_idx[256];
+
+    .reg .pred %p<9>;
+    .reg .u32  %r<22>;
+    .reg .u64  %rd<26>;
+    .reg .f32  %f<12>;
+
+    ld.param.u64 %rd0,  [p_bos_edges];
+    ld.param.u32 %r0,   [p_bos_cnt];
+    ld.param.f32 %f0,   [p_bos_invtot];
+    ld.param.u32 %r1,   [p_num_words];
+    ld.param.u64 %rd1,  [p_top_concepts];
+    ld.param.u64 %rd2,  [p_top_cnt];
+    ld.param.u64 %rd3,  [p_kfield];
+    ld.param.u64 %rd4,  [p_start_energy];
+    ld.param.u64 %rd5,  [p_acc_mask];
+    ld.param.u64 %rd6,  [p_primary_pos];
+    ld.param.u64 %rd7,  [p_log_vp];
+    ld.param.u64 %rd8,  [p_beams_out];
+    ld.param.u64 %rd9,  [p_num_beams_out];
+    ld.param.u64 %rd10, [p_start_scores];
+    ld.param.u64 %rd11, [p_start_wids];
+
+    mov.u32 %r2, %tid.x;
+    ld.global.u32 %r3, [%rd2];
+    min.u32 %r3, %r3, 16;               // n_cseed = min(top_cnt, 16)
+    add.u32 %r4, %r0, %r3;              // total_starts = bos_cnt + n_cseed
+
+    // 1. Score all BOS edges in parallel
+    mov.u32 %r5, %r2;
+BOS_LOOP:
+    setp.ge.u32 %p0, %r5, %r0;
+    @%p0 bra SEED_CONCEPTS;
+
+    cvt.u64.u32 %rd12, %r5; shl.b64 %rd12, %rd12, 3; add.u64 %rd12, %rd0, %rd12;
+    ld.global.v2.u32 {%r6, %r7}, [%rd12]; // sw, count
+
+    mov.f32 %f1, -1.0e30;
+    setp.ge.u32 %p1, %r6, %r1;
+    @%p1 bra BOS_STORE;
+
+    cvt.u64.u32 %rd13, %r6; shl.b64 %rd14, %rd13, 2;
+    add.u64 %rd15, %rd3, %rd14; ld.global.f32 %f2, [%rd15]; // kf
+    add.u64 %rd15, %rd4, %rd14; ld.global.f32 %f3, [%rd15]; // se
+    add.f32 %f4, %f2, %f3;
+    setp.le.f32 %p2, %f4, 0.0;          // require se > 0 || kf > 0
+    @%p2 bra BOS_STORE;
+
+    // p_bos = ln(count * bos_invtot)
+    cvt.rn.f32.u32 %f5, %r7;
+    mul.f32 %f5, %f5, %f0;
+    lg2.approx.f32 %f5, %f5;
+    mul.f32 %f5, %f5, 0.69314718;
+
+    // p_pos = log_vp[primary_pos[sw]]
+    add.u64 %rd16, %rd6, %rd13;
+    ld.global.u8 %r8, [%rd16];
+    min.u32 %r8, %r8, 11;
+    cvt.u64.u32 %rd17, %r8; shl.b64 %rd17, %rd17, 2; add.u64 %rd17, %rd7, %rd17;
+    ld.global.f32 %f6, [%rd17];
+
+    add.f32 %f1, %f5, %f6;
+    add.f32 %f1, %f1, %f4;
+
+BOS_STORE:
+    cvt.u64.u32 %rd18, %r5; shl.b64 %rd18, %rd18, 2;
+    add.u64 %rd19, %rd10, %rd18; st.global.f32 [%rd19], %f1;
+    add.u64 %rd20, %rd11, %rd18; st.global.u32 [%rd20], %r6;
+    add.u32 %r5, %r5, 256;
+    bra BOS_LOOP;
+
+SEED_CONCEPTS:
+    setp.ge.u32 %p0, %r2, %r3;
+    @%p0 bra SEED_SYNC;
+    cvt.u64.u32 %rd12, %r2; shl.b64 %rd12, %rd12, 4; add.u64 %rd12, %rd1, %rd12;
+    ld.global.u32 %r6, [%rd12];         // sw = concepts[tid].wid
+    cvt.u64.u32 %rd13, %r6; shl.b64 %rd14, %rd13, 2;
+    add.u64 %rd15, %rd3, %rd14; ld.global.f32 %f2, [%rd15];
+    add.u64 %rd15, %rd4, %rd14; ld.global.f32 %f3, [%rd15];
+    add.u64 %rd16, %rd6, %rd13; ld.global.u8 %r8, [%rd16];
+    min.u32 %r8, %r8, 11;
+    cvt.u64.u32 %rd17, %r8; shl.b64 %rd17, %rd17, 2; add.u64 %rd17, %rd7, %rd17;
+    ld.global.f32 %f6, [%rd17];
+
+    mov.f32 %f1, -6.0;
+    add.f32 %f1, %f1, %f6;
+    add.f32 %f1, %f1, %f3;
+    add.f32 %f1, %f1, %f2;
+
+    add.u32 %r9, %r0, %r2;
+    cvt.u64.u32 %rd18, %r9; shl.b64 %rd18, %rd18, 2;
+    add.u64 %rd19, %rd10, %rd18; st.global.f32 [%rd19], %f1;
+    add.u64 %rd20, %rd11, %rd18; st.global.u32 [%rd20], %r6;
+
+SEED_SYNC:
+    bar.sync 0;
+
+    // 2. Select up to 20 unique starting words via parallel argmax!
+    mov.u64 %rd21, sh_val;
+    mov.u64 %rd22, sh_idx;
+    mov.u32 %r10, 0;                    // n_beams = 0
+    mov.u32 %r11, 0;                    // attempts = 0
+
+INIT_SEL_LOOP:
+    setp.ge.u32 %p0, %r10, 20;
+    setp.ge.u32 %p1, %r11, 48;
+    or.pred %p0, %p0, %p1;
+    @%p0 bra INIT_DONE;
+
+    mov.f32 %f7, -1.0e30;
+    mov.u32 %r12, 0xFFFFFFFF;
+    mov.u32 %r13, %r2;
+IS_SCAN:
+    setp.ge.u32 %p2, %r13, %r4;
+    @%p2 bra IS_RED;
+    cvt.u64.u32 %rd23, %r13; shl.b64 %rd23, %rd23, 2; add.u64 %rd23, %rd10, %rd23;
+    ld.global.f32 %f8, [%rd23];
+    setp.gt.f32 %p3, %f8, %f7;
+    selp.f32 %f7, %f8, %f7, %p3;
+    selp.u32 %r12, %r13, %r12, %p3;
+    add.u32 %r13, %r13, 256;
+    bra IS_SCAN;
+
+IS_RED:
+    cvt.u64.u32 %rd24, %r2; shl.b64 %rd24, %rd24, 2;
+    add.u64 %rd12, %rd21, %rd24; st.shared.f32 [%rd12], %f7;
+    add.u64 %rd13, %rd22, %rd24; st.shared.u32 [%rd13], %r12;
+    bar.sync 0;
+
+    mov.u32 %r14, 128;
+IS_RED_LOOP:
+    setp.eq.u32 %p4, %r14, 0; @%p4 bra IS_PICK;
+    setp.lt.u32 %p5, %r2, %r14; @!%p5 bra IS_RSYNC;
+    add.u32 %r15, %r2, %r14;
+    cvt.u64.u32 %rd14, %r15; shl.b64 %rd14, %rd14, 2;
+    add.u64 %rd15, %rd21, %rd14; ld.shared.f32 %f9, [%rd15];
+    add.u64 %rd16, %rd22, %rd14; ld.shared.u32 %r16, [%rd16];
+    ld.shared.f32 %f10, [%rd12];
+    setp.gt.f32 %p6, %f9, %f10;
+    @!%p6 bra IS_RSYNC;
+    st.shared.f32 [%rd12], %f9;
+    st.shared.u32 [%rd13], %r16;
+IS_RSYNC:
+    bar.sync 0;
+    shr.u32 %r14, %r14, 1;
+    bra IS_RED_LOOP;
+
+IS_PICK:
+    // Broadcast winner via shared slot 0
+    ld.shared.f32 %f11, [%rd21];
+    ld.shared.u32 %r17, [%rd22];
+    setp.le.f32 %p7, %f11, -1.0e29;
+    setp.eq.u32 %p8, %r17, 0xFFFFFFFF;
+    or.pred %p7, %p7, %p8;
+    @%p7 bra INIT_DONE;
+
+    // Load winning sw
+    cvt.u64.u32 %rd17, %r17; shl.b64 %rd17, %rd17, 2;
+    add.u64 %rd18, %rd11, %rd17; ld.global.u32 %r18, [%rd18]; // sw
+    // Mark this entry consumed by thread 0
+    setp.eq.u32 %p0, %r2, 0;
+    mov.f32 %f10, -2.0e30;
+    add.u64 %rd19, %rd10, %rd17;
+    @%p0 st.global.f32 [%rd19], %f10;
+
+    // Check duplicate against already-picked beams[0..n_beams-1]
+    mov.u32 %r19, 0;
+    mov.u32 %r20, 0;                    // dup flag
+DUP_CHK:
+    setp.ge.u32 %p1, %r19, %r10;
+    @%p1 bra DUP_DONE;
+    cvt.u64.u32 %rd20, %r19; shl.b64 %rd20, %rd20, 7; add.u64 %rd20, %rd8, %rd20;
+    ld.global.u32 %r21, [%rd20 + 20];   // beams[r19].words[0]
+    setp.eq.u32 %p2, %r21, %r18;
+    selp.u32 %r20, 1, %r20, %p2;
+    add.u32 %r19, %r19, 1;
+    bra DUP_CHK;
+DUP_DONE:
+    setp.ne.u32 %p3, %r20, 0;
+    @%p3 bra NEXT_ATTEMPT;
+
+    // Thread 0 writes new GpuBeam into d_beams_out[n_beams]
+    @!%p0 bra INC_BEAM;
+    cvt.u64.u32 %rd23, %r18; shl.b64 %rd23, %rd23, 2;
+    add.u64 %rd24, %rd3, %rd23; ld.global.f32 %f8, [%rd24];  // kf
+    add.u64 %rd25, %rd5, %rd23; ld.global.u32 %r21, [%rd25]; // acc_mask
+
+    cvt.u64.u32 %rd20, %r10; shl.b64 %rd20, %rd20, 7; add.u64 %rd20, %rd8, %rd20;
+    st.global.f32 [%rd20],      %f11;   // score
+    st.global.f32 [%rd20 + 4],  %f8;    // knowledge_sum
+    mov.u32 %r19, 1;
+    st.global.u32 [%rd20 + 8],  %r19;   // len = 1
+    st.global.u32 [%rd20 + 12], %r21;   // src_mask
+    mov.u32 %r19, 0;
+    st.global.u32 [%rd20 + 16], %r19;   // finished = 0
+    st.global.u32 [%rd20 + 20], %r18;   // words[0] = sw
+INC_BEAM:
+    add.u32 %r10, %r10, 1;
+NEXT_ATTEMPT:
+    bar.sync 0;
+    add.u32 %r11, %r11, 1;
+    bra INIT_SEL_LOOP;
+
+INIT_DONE:
+    setp.eq.u32 %p0, %r2, 0;
+    @%p0 st.global.u32 [%rd9], %r10;
+    ret;
+}
+
+// -----------------------------------------------------------------------------
+// Kernel 5: gpu_beam_expand_step
+//   Grid: (28, 1, 1) -- 1 CTA per beam, Block: 128 threads!
+//   Probes GPU open-addressing trigram hash + bigram CSR in shared memory,
+//   merges exact conditional probability (0.75 * P_tri + 0.25 * P_bi),
+//   emits <EOS> directly to d_finished, and scores next candidates in parallel!
+// -----------------------------------------------------------------------------
+.visible .entry gpu_beam_expand_step(
+    .param .u64 p_beams_in,       // GpuBeam[28]
+    .param .u64 p_num_beams_in,   // uint32[1]
+    .param .u32 p_num_words,
+    .param .u64 p_bi_off,         // uint32[N]
+    .param .u64 p_bi_cnt,         // uint32[N]
+    .param .u64 p_bi_invtot,      // float[N]
+    .param .u64 p_bi_edges,       // uint2[E_bi]
+    .param .u64 p_tri_ht,         // uint4[1<<20] {w1, w2, span_idx, pad}
+    .param .u32 p_tri_hmask,      // (1<<20) - 1
+    .param .u64 p_tri_spans,      // {off(u32), cnt(u32), inv_tot(f32), pad(u32)}
+    .param .u64 p_tri_edges,      // uint2[E_tri]
+    .param .u64 p_kfield,         // float[N]
+    .param .u64 p_concept_mask,   // uint32[N]
+    .param .u64 p_step_cands,     // GpuStepCand[28 * 128] (32 bytes each)
+    .param .u64 p_finished,       // GpuBeam[512]
+    .param .u64 p_fin_cnt,        // uint32[1]
+    .param .u32 p_max_finished
+)
+{
+    .shared .align 4 .u32 sh_wids[128];
+    .shared .align 4 .f32 sh_probs[128];
+    .shared .align 4 .u32 sh_bwords[28];
+    .shared .align 4 .u32 sh_meta[8];     // [0]=tri_off, [1]=tri_cnt, [2]=bi_off, [3]=bi_lim, [4]=extra_cnt, [5]=len, [6]=p1, [7]=p2
+    .shared .align 4 .f32 sh_fmeta[4];    // [0]=tri_invtot, [1]=bi_invtot, [2]=b_score, [3]=b_ksum
+
+    .reg .pred %p<10>;
+    .reg .u32  %r<26>;
+    .reg .u64  %rd<26>;
+    .reg .f32  %f<12>;
+
+    ld.param.u64 %rd0,  [p_beams_in];
+    ld.param.u64 %rd1,  [p_num_beams_in];
+    ld.param.u32 %r0,   [p_num_words];
+    ld.param.u64 %rd2,  [p_bi_off];
+    ld.param.u64 %rd3,  [p_bi_cnt];
+    ld.param.u64 %rd4,  [p_bi_invtot];
+    ld.param.u64 %rd5,  [p_bi_edges];
+    ld.param.u64 %rd6,  [p_tri_ht];
+    ld.param.u32 %r1,   [p_tri_hmask];
+    ld.param.u64 %rd7,  [p_tri_spans];
+    ld.param.u64 %rd8,  [p_tri_edges];
+    ld.param.u64 %rd9,  [p_kfield];
+    ld.param.u64 %rd10, [p_concept_mask];
+    ld.param.u64 %rd11, [p_step_cands];
+    ld.param.u64 %rd12, [p_finished];
+    ld.param.u64 %rd13, [p_fin_cnt];
+    ld.param.u32 %r2,   [p_max_finished];
+
+    mov.u32 %r3, %ctaid.x;              // bid
+    mov.u32 %r4, %tid.x;                // tid (0..127)
+
+    // Pre-clear our output candidate slot score to -1e30f!
+    shl.b32 %r5, %r3, 7;                // bid * 128
+    add.u32 %r5, %r5, %r4;              // slot_idx
+    cvt.u64.u32 %rd14, %r5; shl.b64 %rd14, %rd14, 5; add.u64 %rd14, %rd11, %rd14;
+    mov.f32 %f0, -1.0e30;
+    st.global.f32 [%rd14], %f0;
+
+    ld.global.u32 %r6, [%rd1];          // num_beams_in
+    setp.ge.u32 %p0, %r3, %r6;
+    @%p0 bra EXP_DONE;
+
+    // Load beam pointer
+    cvt.u64.u32 %rd15, %r3; shl.b64 %rd15, %rd15, 7; add.u64 %rd15, %rd0, %rd15;
+    ld.global.u32 %r7, [%rd15 + 16];    // finished
+    setp.ne.u32 %p1, %r7, 0;
+    @%p1 bra EXP_DONE;
+
+    mov.u64 %rd16, sh_wids;
+    mov.u64 %rd17, sh_probs;
+    mov.u64 %rd18, sh_bwords;
+    mov.u64 %rd19, sh_meta;
+    mov.u64 %rd20, sh_fmeta;
+
+    // Load beam words[0..26] into shared memory
+    setp.lt.u32 %p2, %r4, 27;
+    @!%p2 bra SKIP_BW;
+    cvt.u64.u32 %rd21, %r4; shl.b64 %rd21, %rd21, 2;
+    add.u64 %rd22, %rd15, 20; add.u64 %rd22, %rd22, %rd21;
+    ld.global.u32 %r8, [%rd22];
+    add.u64 %rd23, %rd18, %rd21;
+    st.shared.u32 [%rd23], %r8;
+SKIP_BW:
+
+    // Thread 0 looks up (tri_off, tri_cnt, tri_invtot) via GPU open-addressing hash + bigram CSR!
+    setp.eq.u32 %p3, %r4, 0;
+    @!%p3 bra META_SYNC;
+
+    ld.global.f32 %f1, [%rd15];         // score
+    ld.global.f32 %f2, [%rd15 + 4];     // ksum
+    ld.global.u32 %r9, [%rd15 + 8];     // len
+    st.shared.f32 [%rd20 + 8],  %f1;
+    st.shared.f32 [%rd20 + 12], %f2;
+    st.shared.u32 [%rd19 + 20], %r9;    // len
+    mov.u32 %r10, 0;
+    st.shared.u32 [%rd19 + 16], %r10;   // extra_cnt = 0
+
+    // p1 = words[len-1], p2 = (len>=2) ? words[len-2] : 0xFFFFFFFE
+    sub.u32 %r11, %r9, 1;
+    cvt.u64.u32 %rd21, %r11; shl.b64 %rd21, %rd21, 2; add.u64 %rd21, %rd15, %rd21;
+    ld.global.u32 %r12, [%rd21 + 20];   // p1
+    mov.u32 %r13, 0xFFFFFFFE;           // kGenBOSWid
+    setp.ge.u32 %p4, %r9, 2;
+    @!%p4 bra GOT_P2;
+    sub.u32 %r11, %r9, 2;
+    cvt.u64.u32 %rd21, %r11; shl.b64 %rd21, %rd21, 2; add.u64 %rd21, %rd15, %rd21;
+    ld.global.u32 %r13, [%rd21 + 20];   // p2
+GOT_P2:
+    st.shared.u32 [%rd19 + 24], %r12;   // p1
+    st.shared.u32 [%rd19 + 28], %r13;   // p2
+
+    // Probe GPU trigram hash table for (p2, p1)
+    mul.lo.u32 %r14, %r13, 2654435761;
+    mul.lo.u32 %r15, %r12, 2246822519;
+    xor.b32    %r14, %r14, %r15;
+    shr.u32    %r15, %r14, 16;
+    xor.b32    %r14, %r14, %r15;
+    and.b32    %r14, %r14, %r1;         // slot
+
+    mov.u32 %r16, 0;                    // tri_off
+    mov.u32 %r17, 0;                    // tri_cnt
+    mov.f32 %f3,  0.0;                  // tri_invtot
+    mov.u32 %r18, 0;                    // probe guard <= 128
+TRI_PROBE:
+    setp.ge.u32 %p5, %r18, 128;
+    @%p5 bra TRI_DONE;
+    cvt.u64.u32 %rd22, %r14; shl.b64 %rd22, %rd22, 4; add.u64 %rd22, %rd6, %rd22;
+    ld.global.v4.u32 {%r19, %r20, %r21, %r22}, [%rd22]; // hw1, hw2, span_idx, pad
+    setp.eq.u32 %p6, %r19, 0xFFFFFFFD;  // empty sentinel
+    @%p6 bra TRI_DONE;
+    setp.eq.u32 %p7, %r19, %r13;
+    setp.eq.u32 %p8, %r20, %r12;
+    and.pred    %p7, %p7, %p8;
+    @%p7 bra TRI_HIT;
+    add.u32 %r14, %r14, 1;
+    and.b32 %r14, %r14, %r1;
+    add.u32 %r18, %r18, 1;
+    bra TRI_PROBE;
+TRI_HIT:
+    cvt.u64.u32 %rd23, %r21; shl.b64 %rd23, %rd23, 4; add.u64 %rd23, %rd7, %rd23;
+    ld.global.u32 %r16, [%rd23];        // tri_off
+    ld.global.u32 %r17, [%rd23 + 4];    // tri_cnt
+    ld.global.f32 %f3,  [%rd23 + 8];    // tri_invtot
+    min.u32 %r17, %r17, 64;
+TRI_DONE:
+    st.shared.u32 [%rd19],     %r16;
+    st.shared.u32 [%rd19 + 4], %r17;
+    st.shared.f32 [%rd20],     %f3;
+
+    // Bigram CSR metadata for p1
+    mov.u32 %r19, 0; mov.u32 %r20, 0; mov.f32 %f4, 0.0;
+    setp.ge.u32 %p5, %r12, %r0;
+    @%p5 bra BI_DONE;
+    cvt.u64.u32 %rd24, %r12; shl.b64 %rd24, %rd24, 2;
+    add.u64 %rd25, %rd2, %rd24; ld.global.u32 %r19, [%rd25]; // bi_off
+    add.u64 %rd25, %rd3, %rd24; ld.global.u32 %r20, [%rd25]; // bi_cnt
+    add.u64 %rd25, %rd4, %rd24; ld.global.f32 %f4,  [%rd25]; // bi_invtot
+    min.u32 %r20, %r20, 64;
+BI_DONE:
+    st.shared.u32 [%rd19 + 8],  %r19;
+    st.shared.u32 [%rd19 + 12], %r20;
+    st.shared.f32 [%rd20 + 4],  %f4;
+
+META_SYNC:
+    bar.sync 0;
+
+    // Load shared metadata into registers
+    ld.shared.u32 %r16, [%rd19];        // tri_off
+    ld.shared.u32 %r17, [%rd19 + 4];    // tri_cnt (<= 64)
+    ld.shared.u32 %r19, [%rd19 + 8];    // bi_off
+    ld.shared.u32 %r20, [%rd19 + 12];   // bi_lim  (<= 64)
+    ld.shared.f32 %f3,  [%rd20];        // tri_invtot
+    ld.shared.f32 %f4,  [%rd20 + 4];    // bi_invtot
+
+    // Step 1: threads 0..tri_cnt-1 populate sh_wids & sh_probs with 0.75 * P_tri
+    setp.lt.u32 %p0, %r4, %r17;
+    @!%p0 bra TRI_POP_SYNC;
+    add.u32 %r8, %r16, %r4;
+    cvt.u64.u32 %rd21, %r8; shl.b64 %rd21, %rd21, 3; add.u64 %rd21, %rd8, %rd21;
+    ld.global.v2.u32 {%r9, %r10}, [%rd21]; // nw, cnt
+    cvt.rn.f32.u32 %f5, %r10;
+    mul.f32 %f5, %f5, %f3;
+    mul.f32 %f5, %f5, 0.75;
+    cvt.u64.u32 %rd22, %r4; shl.b64 %rd22, %rd22, 2;
+    add.u64 %rd23, %rd16, %rd22; st.shared.u32 [%rd23], %r9;
+    add.u64 %rd24, %rd17, %rd22; st.shared.f32 [%rd24], %f5;
+TRI_POP_SYNC:
+    bar.sync 0;
+
+    // Step 2: threads 0..bi_lim-1 merge 0.25 * P_bi into sh_wids/sh_probs!
+    setp.lt.u32 %p0, %r4, %r20;
+    @!%p0 bra BI_MERGE_SYNC;
+    add.u32 %r8, %r19, %r4;
+    cvt.u64.u32 %rd21, %r8; shl.b64 %rd21, %rd21, 3; add.u64 %rd21, %rd5, %rd21;
+    ld.global.v2.u32 {%r9, %r10}, [%rd21]; // bw, cnt
+    cvt.rn.f32.u32 %f5, %r10;
+    mul.f32 %f5, %f5, %f4;
+    mul.f32 %f5, %f5, 0.25;
+
+    // Search sh_wids[0..tri_cnt-1] for bw
+    mov.u32 %r11, 0;
+    mov.u32 %r12, 0xFFFFFFFF;           // found_idx
+SEARCH_TRI:
+    setp.ge.u32 %p1, %r11, %r17;
+    @%p1 bra SEARCH_DONE;
+    cvt.u64.u32 %rd22, %r11; shl.b64 %rd22, %rd22, 2; add.u64 %rd22, %rd16, %rd22;
+    ld.shared.u32 %r13, [%rd22];
+    setp.eq.u32 %p2, %r13, %r9;
+    @!%p2 bra SEARCH_NEXT;
+    mov.u32 %r12, %r11;
+    bra SEARCH_DONE;
+SEARCH_NEXT:
+    add.u32 %r11, %r11, 1;
+    bra SEARCH_TRI;
+SEARCH_DONE:
+    setp.ne.u32 %p3, %r12, 0xFFFFFFFF;
+    @!%p3 bra APPEND_BI;
+    // Merge into existing trigram slot (unique bigram targets => no conflict!)
+    cvt.u64.u32 %rd22, %r12; shl.b64 %rd22, %rd22, 2; add.u64 %rd22, %rd17, %rd22;
+    ld.shared.f32 %f6, [%rd22];
+    add.f32 %f6, %f6, %f5;
+    st.shared.f32 [%rd22], %f6;
+    bra BI_MERGE_SYNC;
+APPEND_BI:
+    atom.shared.add.u32 %r14, [%rd19 + 16], 1; // extra slot
+    add.u32 %r14, %r17, %r14;
+    setp.ge.u32 %p4, %r14, 128;
+    @%p4 bra BI_MERGE_SYNC;
+    cvt.u64.u32 %rd22, %r14; shl.b64 %rd22, %rd22, 2;
+    add.u64 %rd23, %rd16, %rd22; st.shared.u32 [%rd23], %r9;
+    add.u64 %rd24, %rd17, %rd22; st.shared.f32 [%rd24], %f5;
+
+BI_MERGE_SYNC:
+    bar.sync 0;
+
+    // Step 3: Score every merged candidate in parallel (tid < total_cands)!
+    ld.shared.u32 %r21, [%rd19 + 16];   // extra_cnt
+    add.u32 %r21, %r17, %r21;
+    min.u32 %r21, %r21, 128;
+    setp.ge.u32 %p0, %r4, %r21;
+    @%p0 bra EXP_DONE;
+
+    cvt.u64.u32 %rd22, %r4; shl.b64 %rd22, %rd22, 2;
+    add.u64 %rd23, %rd16, %rd22; ld.shared.u32 %r9, [%rd23];  // nw
+    add.u64 %rd24, %rd17, %rd22; ld.shared.f32 %f5, [%rd24];  // prob
+
+    // seq_logp = ln(clamp(prob, 1e-9, 1.0))
+    max.f32 %f5, %f5, 1.0e-9;
+    min.f32 %f5, %f5, 1.0;
+    lg2.approx.f32 %f6, %f5;
+    mul.f32 %f6, %f6, 0.69314718;       // seq_logp
+
+    ld.shared.u32 %r10, [%rd19 + 20];   // len
+    ld.shared.f32 %f1,  [%rd20 + 8];    // b_score
+    ld.shared.f32 %f2,  [%rd20 + 12];   // b_ksum
+
+    // Handle <EOS> = 0xFFFFFFFF -> append finished beam to d_finished!
+    setp.eq.u32 %p1, %r9, 0xFFFFFFFF;
+    @!%p1 bra NOT_EOS;
+    setp.lt.u32 %p2, %r10, 3;
+    @%p2 bra EXP_DONE;
+    atom.global.add.u32 %r11, [%rd13], 1;
+    setp.ge.u32 %p3, %r11, %r2;
+    @%p3 bra EXP_DONE;
+
+    add.f32 %f7, %f1, %f6;              // fin.score
+    ld.global.u32 %r12, [%rd15 + 12];   // src_mask
+    cvt.u64.u32 %rd25, %r11; shl.b64 %rd25, %rd25, 7; add.u64 %rd25, %rd12, %rd25;
+    st.global.f32 [%rd25],      %f7;
+    st.global.f32 [%rd25 + 4],  %f2;
+    st.global.u32 [%rd25 + 8],  %r10;
+    st.global.u32 [%rd25 + 12], %r12;
+    mov.u32 %r13, 1;
+    st.global.u32 [%rd25 + 16], %r13;   // finished = 1
+    // Copy beam words[0..len-1]
+    mov.u32 %r14, 0;
+COPY_EOS_W:
+    setp.ge.u32 %p4, %r14, %r10;
+    @%p4 bra EXP_DONE;
+    cvt.u64.u32 %rd21, %r14; shl.b64 %rd21, %rd21, 2;
+    add.u64 %rd22, %rd18, %rd21; ld.shared.u32 %r15, [%rd22];
+    add.u64 %rd23, %rd25, 20; add.u64 %rd23, %rd23, %rd21;
+    st.global.u32 [%rd23], %r15;
+    add.u32 %r14, %r14, 1;
+    bra COPY_EOS_W;
+
+NOT_EOS:
+    setp.ge.u32 %p2, %r9, %r0;
+    @%p2 bra EXP_DONE;
+    ld.shared.u32 %r12, [%rd19 + 24];   // p1
+    ld.shared.u32 %r13, [%rd19 + 28];   // p2
+    setp.eq.u32 %p3, %r9, %r12;
+    setp.eq.u32 %p4, %r9, %r13;
+    or.pred %p3, %p3, %p4;
+    @%p3 bra EXP_DONE;
+
+    // Check if nw is already in beam.words[0..len-1]
+    mov.u32 %r14, 0;
+    mov.u32 %r15, 0;                    // used
+USED_LOOP:
+    setp.ge.u32 %p5, %r14, %r10;
+    @%p5 bra USED_DONE;
+    cvt.u64.u32 %rd21, %r14; shl.b64 %rd21, %rd21, 2; add.u64 %rd21, %rd18, %rd21;
+    ld.shared.u32 %r22, [%rd21];
+    setp.eq.u32 %p6, %r22, %r9;
+    selp.u32 %r15, 1, %r15, %p6;
+    add.u32 %r14, %r14, 1;
+    bra USED_LOOP;
+USED_DONE:
+    cvt.u64.u32 %rd21, %r9; shl.b64 %rd21, %rd21, 2;
+    mov.f32 %f8, 0.0;
+    setp.eq.u32 %p7, %r15, 0;
+    @!%p7 bra SKIP_KF;
+    add.u64 %rd22, %rd9, %rd21;
+    ld.global.f32 %f8, [%rd22];         // kf = d_kfield[nw]
+SKIP_KF:
+    add.u64 %rd23, %rd10, %rd21;
+    ld.global.u32 %r23, [%rd23];        // wmask = d_concept_mask[nw]
+    ld.global.u32 %r24, [%rd15 + 12];   // beam.src_mask
+    or.b32 %r24, %r24, %r23;
+
+    add.f32 %f9, %f1, %f6;
+    add.f32 %f9, %f9, %f8;              // new_score = score + seq_logp + kf
+
+    // Write candidate into d_step_cands[bid*128 + tid]
+    st.global.f32 [%rd14],      %f9;    // score
+    st.global.f32 [%rd14 + 4],  %f8;    // kf
+    st.global.u32 [%rd14 + 8],  %r3;    // parent_beam = bid
+    st.global.u32 [%rd14 + 12], %r9;    // next_wid = nw
+    st.global.u32 [%rd14 + 16], %r24;   // next_mask
+
+EXP_DONE:
+    ret;
+}
+
+// -----------------------------------------------------------------------------
+// Kernel 6: gpu_beam_prune_step
+//   Grid: (1, 1, 1), Block: 256
+//   Selects the top 28 candidates from d_step_cands[0..num_beams*128-1] and
+//   materializes them into d_beams_out[0..next_n-1] directly in GPU VRAM!
+// -----------------------------------------------------------------------------
+.visible .entry gpu_beam_prune_step(
+    .param .u64 p_beams_in,
+    .param .u64 p_num_beams_in,
+    .param .u64 p_step_cands,
+    .param .u64 p_beams_out,
+    .param .u64 p_num_beams_out
+)
+{
+    .shared .align 4 .f32 sh_val[256];
+    .shared .align 4 .u32 sh_idx[256];
+
+    .reg .pred %p<8>;
+    .reg .u32  %r<18>;
+    .reg .u64  %rd<20>;
+    .reg .f32  %f<8>;
+
+    ld.param.u64 %rd0, [p_beams_in];
+    ld.param.u64 %rd1, [p_num_beams_in];
+    ld.param.u64 %rd2, [p_step_cands];
+    ld.param.u64 %rd3, [p_beams_out];
+    ld.param.u64 %rd4, [p_num_beams_out];
+
+    mov.u32 %r0, %tid.x;
+    ld.global.u32 %r1, [%rd1];
+    shl.b32 %r2, %r1, 7;                // total_cands = num_beams_in * 128
+
+    mov.u64 %rd5, sh_val;
+    mov.u64 %rd6, sh_idx;
+    mov.u32 %r3, 0;                     // out_k = 0
+
+PRUNE_LOOP:
+    setp.ge.u32 %p0, %r3, 28;
+    @%p0 bra PRUNE_DONE;
+
+    mov.f32 %f0, -1.0e30;
+    mov.u32 %r4, 0xFFFFFFFF;
+    mov.u32 %r5, %r0;
+PR_SCAN:
+    setp.ge.u32 %p1, %r5, %r2;
+    @%p1 bra PR_RED;
+    cvt.u64.u32 %rd7, %r5; shl.b64 %rd7, %rd7, 5; add.u64 %rd7, %rd2, %rd7;
+    ld.global.f32 %f1, [%rd7];
+    setp.gt.f32 %p2, %f1, %f0;
+    selp.f32 %f0, %f1, %f0, %p2;
+    selp.u32 %r4, %r5, %r4, %p2;
+    add.u32 %r5, %r5, 256;
+    bra PR_SCAN;
+
+PR_RED:
+    cvt.u64.u32 %rd8, %r0; shl.b64 %rd8, %rd8, 2;
+    add.u64 %rd9,  %rd5, %rd8; st.shared.f32 [%rd9],  %f0;
+    add.u64 %rd10, %rd6, %rd8; st.shared.u32 [%rd10], %r4;
+    bar.sync 0;
+
+    mov.u32 %r6, 128;
+PR_RED_LOOP:
+    setp.eq.u32 %p3, %r6, 0; @%p3 bra PR_PICK;
+    setp.lt.u32 %p4, %r0, %r6; @!%p4 bra PR_SYNC;
+    add.u32 %r7, %r0, %r6;
+    cvt.u64.u32 %rd11, %r7; shl.b64 %rd11, %rd11, 2;
+    add.u64 %rd12, %rd5, %rd11; ld.shared.f32 %f2, [%rd12];
+    add.u64 %rd13, %rd6, %rd11; ld.shared.u32 %r8, [%rd13];
+    ld.shared.f32 %f3, [%rd9];
+    setp.gt.f32 %p5, %f2, %f3;
+    @!%p5 bra PR_SYNC;
+    st.shared.f32 [%rd9],  %f2;
+    st.shared.u32 [%rd10], %r8;
+PR_SYNC:
+    bar.sync 0;
+    shr.u32 %r6, %r6, 1;
+    bra PR_RED_LOOP;
+
+PR_PICK:
+    ld.shared.f32 %f4, [%rd5];
+    ld.shared.u32 %r9, [%rd6];
+    setp.le.f32 %p6, %f4, -1.0e29;
+    setp.eq.u32 %p7, %r9, 0xFFFFFFFF;
+    or.pred %p6, %p6, %p7;
+    @%p6 bra PRUNE_DONE;
+
+    // Load winning StepCand[r9]
+    cvt.u64.u32 %rd14, %r9; shl.b64 %rd14, %rd14, 5; add.u64 %rd14, %rd2, %rd14;
+    ld.global.f32 %f5,  [%rd14 + 4];    // kf
+    ld.global.u32 %r10, [%rd14 + 8];    // parent_beam
+    ld.global.u32 %r11, [%rd14 + 12];   // next_wid
+    ld.global.u32 %r12, [%rd14 + 16];   // next_mask
+
+    // Parent & dst beam pointers
+    cvt.u64.u32 %rd15, %r10; shl.b64 %rd15, %rd15, 7; add.u64 %rd15, %rd0, %rd15;
+    cvt.u64.u32 %rd16, %r3;  shl.b64 %rd16, %rd16, 7; add.u64 %rd16, %rd3, %rd16;
+    ld.global.u32 %r13, [%rd15 + 8];    // parent_len
+
+    // Parallel copy of parent words[0..parent_len-1] by threads 0..26!
+    setp.lt.u32 %p0, %r0, %r13;
+    @!%p0 bra PR_HDR;
+    cvt.u64.u32 %rd17, %r0; shl.b64 %rd17, %rd17, 2;
+    add.u64 %rd18, %rd15, 20; add.u64 %rd18, %rd18, %rd17;
+    ld.global.u32 %r14, [%rd18];
+    add.u64 %rd19, %rd16, 20; add.u64 %rd19, %rd19, %rd17;
+    st.global.u32 [%rd19], %r14;
+
+PR_HDR:
+    setp.eq.u32 %p1, %r0, 0;
+    @!%p1 bra PR_NEXT;
+    // Mark candidate consumed
+    mov.f32 %f6, -2.0e30;
+    st.global.f32 [%rd14], %f6;
+    // Write beam header + appended word
+    ld.global.f32 %f7, [%rd15 + 4];     // parent ksum
+    add.f32 %f7, %f7, %f5;
+    add.u32 %r15, %r13, 1;              // new_len
+    st.global.f32 [%rd16],      %f4;    // score
+    st.global.f32 [%rd16 + 4],  %f7;    // knowledge_sum
+    st.global.u32 [%rd16 + 8],  %r15;   // len
+    st.global.u32 [%rd16 + 12], %r12;   // src_mask
+    mov.u32 %r16, 0;
+    st.global.u32 [%rd16 + 16], %r16;   // finished = 0
+    cvt.u64.u32 %rd17, %r13; shl.b64 %rd17, %rd17, 2;
+    add.u64 %rd19, %rd16, 20; add.u64 %rd19, %rd19, %rd17;
+    st.global.u32 [%rd19], %r11;        // words[parent_len] = next_wid
+
+PR_NEXT:
+    bar.sync 0;
+    add.u32 %r3, %r3, 1;
+    bra PRUNE_LOOP;
+
+PRUNE_DONE:
+    setp.eq.u32 %p0, %r0, 0;
+    @%p0 st.global.u32 [%rd4], %r3;
+    ret;
+}
+
+// -----------------------------------------------------------------------------
+// Kernel 7: gpu_finalize_streams
+//   Grid: (1, 1, 1), Block: 256
+//   Appends remaining active beams (len >= 3) to d_finished and selects Top-32
+//   highest-scoring finished streams into d_top_streams[0..n-1]!
+// -----------------------------------------------------------------------------
+.visible .entry gpu_finalize_streams(
+    .param .u64 p_beams_cur,
+    .param .u64 p_num_beams_cur,
+    .param .u64 p_finished,
+    .param .u64 p_fin_cnt,
+    .param .u32 p_max_finished,
+    .param .u64 p_top_streams,    // GpuBeam[32]
+    .param .u64 p_top_stream_cnt  // uint32[1]
+)
+{
+    .shared .align 4 .f32 sh_val[256];
+    .shared .align 4 .u32 sh_idx[256];
+
+    .reg .pred %p<8>;
+    .reg .u32  %r<16>;
+    .reg .u64  %rd<20>;
+    .reg .f32  %f<8>;
+
+    ld.param.u64 %rd0, [p_beams_cur];
+    ld.param.u64 %rd1, [p_num_beams_cur];
+    ld.param.u64 %rd2, [p_finished];
+    ld.param.u64 %rd3, [p_fin_cnt];
+    ld.param.u32 %r0,  [p_max_finished];
+    ld.param.u64 %rd4, [p_top_streams];
+    ld.param.u64 %rd5, [p_top_stream_cnt];
+
+    mov.u32 %r1, %tid.x;
+
+    // 1. Thread 0 appends remaining active beams (len >= 3) to d_finished
+    setp.eq.u32 %p0, %r1, 0;
+    @!%p0 bra FIN_SYNC;
+    ld.global.u32 %r2, [%rd1];          // nb
+    ld.global.u32 %r3, [%rd3];          // fcnt
+    min.u32 %r3, %r3, %r0;
+    mov.u32 %r4, 0;
+APP_LOOP:
+    setp.ge.u32 %p1, %r4, %r2;
+    setp.ge.u32 %p2, %r3, %r0;
+    or.pred %p1, %p1, %p2;
+    @%p1 bra APP_DONE;
+    cvt.u64.u32 %rd6, %r4; shl.b64 %rd6, %rd6, 7; add.u64 %rd6, %rd0, %rd6;
+    ld.global.u32 %r5, [%rd6 + 8];      // len
+    ld.global.u32 %r6, [%rd6 + 16];     // finished
+    setp.lt.u32 %p3, %r5, 3;
+    setp.ne.u32 %p4, %r6, 0;
+    or.pred %p3, %p3, %p4;
+    @%p3 bra APP_NEXT;
+    cvt.u64.u32 %rd7, %r3; shl.b64 %rd7, %rd7, 7; add.u64 %rd7, %rd2, %rd7;
+    mov.u32 %r7, 0;
+COPY_B32:
+    setp.ge.u32 %p5, %r7, 32;
+    @%p5 bra COPY_BDONE;
+    cvt.u64.u32 %rd8, %r7; shl.b64 %rd8, %rd8, 2;
+    add.u64 %rd9,  %rd6, %rd8; ld.global.u32 %r8, [%rd9];
+    add.u64 %rd10, %rd7, %rd8; st.global.u32 [%rd10], %r8;
+    add.u32 %r7, %r7, 1;
+    bra COPY_B32;
+COPY_BDONE:
+    add.u32 %r3, %r3, 1;
+APP_NEXT:
+    add.u32 %r4, %r4, 1;
+    bra APP_LOOP;
+APP_DONE:
+    st.global.u32 [%rd3], %r3;
+FIN_SYNC:
+    bar.sync 0;
+
+    // 2. Select Top-32 highest-scoring streams from d_finished[0..fcnt-1]
+    ld.global.u32 %r2, [%rd3];
+    min.u32 %r2, %r2, %r0;
+    min.u32 %r3, %r2, 32;
+    mov.u64 %rd11, sh_val;
+    mov.u64 %rd12, sh_idx;
+    mov.u32 %r4, 0;                     // out_i = 0
+
+FSEL_LOOP:
+    setp.ge.u32 %p0, %r4, %r3;
+    @%p0 bra FSEL_DONE;
+
+    mov.f32 %f0, -1.0e30;
+    mov.u32 %r5, 0xFFFFFFFF;
+    mov.u32 %r6, %r1;
+FS_SCAN:
+    setp.ge.u32 %p1, %r6, %r2;
+    @%p1 bra FS_RED;
+    cvt.u64.u32 %rd6, %r6; shl.b64 %rd6, %rd6, 7; add.u64 %rd6, %rd2, %rd6;
+    ld.global.f32 %f1, [%rd6];
+    setp.gt.f32 %p2, %f1, %f0;
+    selp.f32 %f0, %f1, %f0, %p2;
+    selp.u32 %r5, %r6, %r5, %p2;
+    add.u32 %r6, %r6, 256;
+    bra FS_SCAN;
+
+FS_RED:
+    cvt.u64.u32 %rd7, %r1; shl.b64 %rd7, %rd7, 2;
+    add.u64 %rd8, %rd11, %rd7; st.shared.f32 [%rd8], %f0;
+    add.u64 %rd9, %rd12, %rd7; st.shared.u32 [%rd9], %r5;
+    bar.sync 0;
+
+    mov.u32 %r7, 128;
+FS_RED_LOOP:
+    setp.eq.u32 %p3, %r7, 0; @%p3 bra FS_PICK;
+    setp.lt.u32 %p4, %r1, %r7; @!%p4 bra FS_RSYNC;
+    add.u32 %r8, %r1, %r7;
+    cvt.u64.u32 %rd13, %r8; shl.b64 %rd13, %rd13, 2;
+    add.u64 %rd14, %rd11, %rd13; ld.shared.f32 %f2, [%rd14];
+    add.u64 %rd15, %rd12, %rd13; ld.shared.u32 %r9, [%rd15];
+    ld.shared.f32 %f3, [%rd8];
+    setp.gt.f32 %p5, %f2, %f3;
+    @!%p5 bra FS_RSYNC;
+    st.shared.f32 [%rd8], %f2;
+    st.shared.u32 [%rd9], %r9;
+FS_RSYNC:
+    bar.sync 0;
+    shr.u32 %r7, %r7, 1;
+    bra FS_RED_LOOP;
+
+FS_PICK:
+    ld.shared.f32 %f4, [%rd11];
+    ld.shared.u32 %r10, [%rd12];
+    setp.le.f32 %p6, %f4, -1.0e29;
+    setp.eq.u32 %p7, %r10, 0xFFFFFFFF;
+    or.pred %p6, %p6, %p7;
+    @%p6 bra FSEL_DONE;
+
+    // Parallel copy 32 x uint32 (128 bytes) from d_finished[r10] -> d_top_streams[r4]!
+    cvt.u64.u32 %rd16, %r10; shl.b64 %rd16, %rd16, 7; add.u64 %rd16, %rd2, %rd16;
+    cvt.u64.u32 %rd17, %r4;  shl.b64 %rd17, %rd17, 7; add.u64 %rd17, %rd4, %rd17;
+    setp.lt.u32 %p0, %r1, 32;
+    @!%p0 bra FS_CONSUME;
+    cvt.u64.u32 %rd18, %r1; shl.b64 %rd18, %rd18, 2;
+    add.u64 %rd19, %rd16, %rd18; ld.global.u32 %r11, [%rd19];
+    add.u64 %rd19, %rd17, %rd18; st.global.u32 [%rd19], %r11;
+FS_CONSUME:
+    bar.sync 0;
+    setp.eq.u32 %p1, %r1, 0;
+    mov.f32 %f5, -2.0e30;
+    @%p1 st.global.f32 [%rd16], %f5;
+    bar.sync 0;
+    add.u32 %r4, %r4, 1;
+    bra FSEL_LOOP;
+
+FSEL_DONE:
+    setp.eq.u32 %p0, %r1, 0;
+    @%p0 st.global.u32 [%rd5], %r4;
+    ret;
+}
+
+// -----------------------------------------------------------------------------
+// Kernel 8: gpu_clear_touched
+//   Resets ONLY the touched words in d_acc_energy, d_acc_mask, d_kfield,
+//   d_concept_mask, and d_start_energy in microseconds!
+// -----------------------------------------------------------------------------
+.visible .entry gpu_clear_touched(
+    .param .u64 p_touched,
+    .param .u64 p_touched_cnt,
+    .param .u64 p_touched_starts,
+    .param .u64 p_tstart_cnt,
+    .param .u32 p_max_touched,
+    .param .u64 p_acc_energy,
+    .param .u64 p_acc_mask,
+    .param .u64 p_kfield,
+    .param .u64 p_concept_mask,
+    .param .u64 p_start_energy
+)
+{
+    .reg .pred %p<3>;
+    .reg .u32  %r<9>;
+    .reg .u64  %rd<14>;
+
+    ld.param.u64 %rd0, [p_touched];
+    ld.param.u64 %rd1, [p_touched_cnt];
+    ld.param.u64 %rd2, [p_touched_starts];
+    ld.param.u64 %rd3, [p_tstart_cnt];
+    ld.param.u32 %r0,  [p_max_touched];
+    ld.param.u64 %rd4, [p_acc_energy];
+    ld.param.u64 %rd5, [p_acc_mask];
+    ld.param.u64 %rd6, [p_kfield];
+    ld.param.u64 %rd7, [p_concept_mask];
+    ld.param.u64 %rd8, [p_start_energy];
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+
+    ld.global.u32 %r5, [%rd1]; min.u32 %r5, %r5, %r0;
+    setp.ge.u32 %p0, %r4, %r5;
+    @%p0 bra CLR_STARTS;
+
+    cvt.u64.u32 %rd9, %r4; shl.b64 %rd9, %rd9, 4; add.u64 %rd9, %rd0, %rd9;
+    ld.global.u32 %r6, [%rd9];          // wid
+    cvt.u64.u32 %rd10, %r6; shl.b64 %rd10, %rd10, 2;
+    mov.u32 %r7, 0;
+    add.u64 %rd11, %rd4, %rd10; st.global.u32 [%rd11], %r7;
+    add.u64 %rd11, %rd5, %rd10; st.global.u32 [%rd11], %r7;
+    add.u64 %rd11, %rd6, %rd10; st.global.u32 [%rd11], %r7;
+    add.u64 %rd11, %rd7, %rd10; st.global.u32 [%rd11], %r7;
+
+CLR_STARTS:
+    ld.global.u32 %r8, [%rd3]; min.u32 %r8, %r8, %r0;
+    setp.ge.u32 %p1, %r4, %r8;
+    @%p1 bra CLR_DONE;
+    cvt.u64.u32 %rd12, %r4; shl.b64 %rd12, %rd12, 2; add.u64 %rd12, %rd2, %rd12;
+    ld.global.u32 %r6, [%rd12];
+    cvt.u64.u32 %rd13, %r6; shl.b64 %rd13, %rd13, 2;
+    mov.u32 %r7, 0;
+    add.u64 %rd11, %rd8, %rd13; st.global.u32 [%rd11], %r7;
+
+CLR_DONE:
+    ret;
+}
