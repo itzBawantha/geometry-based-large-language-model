@@ -45,9 +45,9 @@ struct alignas(16) GpuBeamRec {
     uint32_t len;
     uint32_t src_mask;
     uint32_t finished;
-    uint32_t words[27];
+    uint32_t words[123];
 };
-static_assert(sizeof(GpuBeamRec) == 128, "GpuBeamRec must be 128 bytes");
+static_assert(sizeof(GpuBeamRec) == 512, "GpuBeamRec must be 512 bytes");
 
 struct alignas(16) GpuTriSpanRec {
     uint32_t off;
@@ -69,13 +69,14 @@ class GpuGenerativeEngine {
 public:
     static constexpr uint32_t kTriEmptySent = 0xFFFFFFFDu;
     static constexpr uint32_t kMaxTouched   = 262144u;
-    static constexpr uint32_t kMaxFinished  = 512u;
+    static constexpr uint32_t kMaxFinished  = 1024u;
+    static constexpr uint32_t kTopConcepts  = 96u;
 
     uint32_t tri_hash_size = 1u << 20;
     uint32_t tri_hash_mask = (1u << 20) - 1u;
 
     CUmodule   mod = nullptr;
-    CUfunction fn_pour = nullptr, fn_collect = nullptr, fn_top48 = nullptr;
+    CUfunction fn_pour = nullptr, fn_rec_pour = nullptr, fn_collect = nullptr, fn_top96 = nullptr;
     CUfunction fn_init_beams = nullptr, fn_expand = nullptr, fn_prune = nullptr;
     CUfunction fn_finalize = nullptr, fn_clear = nullptr;
     CUevent    ev_s = nullptr, ev_e = nullptr;
@@ -138,8 +139,9 @@ public:
             return false;
         }
         CU_CHECK(cuModuleGetFunction(&fn_pour,       mod, "gpu_bayes_concept_pour"));
+        CU_CHECK(cuModuleGetFunction(&fn_rec_pour,   mod, "gpu_recurrent_pour"));
         CU_CHECK(cuModuleGetFunction(&fn_collect,    mod, "gpu_collect_active"));
-        CU_CHECK(cuModuleGetFunction(&fn_top48,      mod, "gpu_select_top48_kfield"));
+        CU_CHECK(cuModuleGetFunction(&fn_top96,      mod, "gpu_select_top96_kfield"));
         CU_CHECK(cuModuleGetFunction(&fn_init_beams, mod, "gpu_init_beams"));
         CU_CHECK(cuModuleGetFunction(&fn_expand,     mod, "gpu_beam_expand_step"));
         CU_CHECK(cuModuleGetFunction(&fn_prune,      mod, "gpu_beam_prune_step"));
@@ -284,7 +286,7 @@ public:
         alloc_zero(d_touched_cnt,    4);
         alloc_zero(d_touched_starts, static_cast<size_t>(kMaxTouched) * 4);
         alloc_zero(d_tstart_cnt,     4);
-        alloc_zero(d_top_concepts,   48 * sizeof(GpuConceptRec));
+        alloc_zero(d_top_concepts,   kTopConcepts * sizeof(GpuConceptRec));
         alloc_zero(d_top_cnt,        4);
         alloc_zero(d_start_scores,   static_cast<size_t>(bos_cnt + 32) * 4);
         alloc_zero(d_start_wids,     static_cast<size_t>(bos_cnt + 32) * 4);
@@ -305,10 +307,10 @@ public:
         return true;
     }
 
-    // 100% ON-GPU GENERATIVE SYNTHESIS!
+    // 100% ON-GPU MULTI-SENTENCE GENERATIVE SYNTHESIS (up to 96 tokens + recurrent Sphere-4 memory!)
     template <typename LexT>
     GenWaveResult generate_gpu(const GenerativeSponge& gs, const LexT& lex,
-                               const std::string& q_text, int max_gen_words = 26) {
+                               const std::string& q_text, int max_gen_words = 88) {
         GenWaveResult res;
         if (!ready || !gs.loaded()) return res;
 
@@ -375,9 +377,9 @@ public:
                           &d_touched, &d_touched_cnt, &max_t, &d_touched_starts, &d_tstart_cnt};
         CU_CHECK(cuLaunchKernel(fn_collect, (nw + 255u) / 256u, 1, 1, 256, 1, 1, 0, nullptr, a_coll, nullptr));
 
-        // 3. Exact Top-48 Concept Selection & Live Knowledge Field in VRAM!
-        void* a_top48[] = {&d_touched, &d_touched_cnt, &max_t, &d_top_concepts, &d_top_cnt, &d_kfield, &d_concept_mask};
-        CU_CHECK(cuLaunchKernel(fn_top48, 1, 1, 1, 256, 1, 1, 0, nullptr, a_top48, nullptr));
+        // 3. Exact Top-96 Concept Selection & Live Knowledge Field in VRAM!
+        void* a_top96[] = {&d_touched, &d_touched_cnt, &max_t, &d_top_concepts, &d_top_cnt, &d_kfield, &d_concept_mask};
+        CU_CHECK(cuLaunchKernel(fn_top96, 1, 1, 1, 256, 1, 1, 0, nullptr, a_top96, nullptr));
 
         // 4. Parallel <BOS> + Concept Seed Beam Init on GPU!
         uint32_t bcnt = bos_cnt;
@@ -387,12 +389,19 @@ public:
                           &d_beams_a, &d_nbeams_a, &d_start_scores, &d_start_wids};
         CU_CHECK(cuLaunchKernel(fn_init_beams, 1, 1, 1, 256, 1, 1, 0, nullptr, a_init, nullptr));
 
-        // 5. 25-Step Parallel 28-Beam Trigram/Bigram Walk — 100% ON GPU!
+        // 5. Multi-Sentence Parallel 28-Beam Walk (up to 120 tokens) + Recurrent Sphere-4 Working Memory!
         CUdeviceptr cur_b = d_beams_a, nxt_b = d_beams_b;
         CUdeviceptr cur_n = d_nbeams_a, nxt_n = d_nbeams_b;
         uint32_t hmask = tri_hash_mask, max_fin = kMaxFinished;
-        int steps = std::min(26, max_gen_words);
+        uint32_t base_w = lex.base_word_count ? lex.base_word_count : nw;
+        int steps = std::min(120, max_gen_words);
         for (int step = 1; step < steps; ++step) {
+            // Every 16 tokens, trigger Recurrent Sphere-4 Working Memory from the active frontier!
+            if (step % 16 == 0) {
+                void* a_rec[] = {&cur_b, &cur_n, &base_w, &nw, &d_q2a_off, &d_q2a_cnt, &d_q2a_invpq, &d_q2a_edges,
+                                 &d_log_aw_hits, &d_acc_mask, &d_kfield, &d_touched, &d_touched_cnt};
+                CU_CHECK(cuLaunchKernel(fn_rec_pour, 6, 1, 1, 256, 1, 1, 0, nullptr, a_rec, nullptr));
+            }
             void* a_exp[] = {&cur_b, &cur_n, &nw, &d_bi_off, &d_bi_cnt, &d_bi_invtot, &d_bi_edges,
                              &d_tri_ht, &hmask, &d_tri_spans, &d_tri_edges,
                              &d_kfield, &d_concept_mask, &d_step_cands, &d_finished, &d_fin_cnt, &max_fin};
@@ -405,7 +414,7 @@ public:
             std::swap(cur_n, nxt_n);
         }
 
-        // 6. Finalize Top-32 Streams on GPU!
+        // 6. Finalize Top-32 Streams on GPU (ranked by exact per-token mean flow!)
         void* a_fin[] = {&cur_b, &cur_n, &d_finished, &d_fin_cnt, &max_fin, &d_top_streams, &d_top_stream_cnt};
         CU_CHECK(cuLaunchKernel(fn_finalize, 1, 1, 1, 256, 1, 1, 0, nullptr, a_fin, nullptr));
 
@@ -418,13 +427,13 @@ public:
         CU_CHECK(cuEventSynchronize(ev_e));
         CU_CHECK(cuEventElapsedTime(&last_gpu_ms, ev_s, ev_e));
 
-        // Download ONLY tiny winning outputs (~4.8 KB total!)
+        // Download ONLY tiny winning outputs (~17 KB total!)
         uint32_t h_top_c_cnt = 0, h_top_s_cnt = 0;
-        GpuConceptRec h_concepts[48];
+        GpuConceptRec h_concepts[kTopConcepts];
         GpuBeamRec    h_streams[32];
         CU_CHECK(cuMemcpyDtoH_v2(&h_top_c_cnt, d_top_cnt, sizeof(uint32_t)));
         CU_CHECK(cuMemcpyDtoH_v2(&h_top_s_cnt, d_top_stream_cnt, sizeof(uint32_t)));
-        if (h_top_c_cnt > 48) h_top_c_cnt = 48;
+        if (h_top_c_cnt > kTopConcepts) h_top_c_cnt = kTopConcepts;
         if (h_top_s_cnt > 32) h_top_s_cnt = 32;
         if (h_top_c_cnt > 0) CU_CHECK(cuMemcpyDtoH_v2(h_concepts, d_top_concepts, h_top_c_cnt * sizeof(GpuConceptRec)));
         if (h_top_s_cnt > 0) CU_CHECK(cuMemcpyDtoH_v2(h_streams,  d_top_streams,  h_top_s_cnt * sizeof(GpuBeamRec)));
@@ -438,7 +447,7 @@ public:
         std::unordered_set<std::string> seen_txt;
         for (uint32_t i = 0; i < h_top_s_cnt; ++i) {
             const auto& bm = h_streams[i];
-            uint32_t blen = std::min<uint32_t>(bm.len, 27u);
+            uint32_t blen = std::min<uint32_t>(bm.len, 123u);
             if (blen < 3) continue;
             std::vector<uint32_t> wids;
             wids.reserve(blen);
