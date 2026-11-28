@@ -20,6 +20,7 @@
 
 #include "../include/cuda_driver_min.hpp"
 #include "../include/talk_hud.hpp"
+#include "../include/token_sponge.hpp"
 
 #include <SDL2/SDL.h>
 #define GL_GLEXT_PROTOTYPES
@@ -600,8 +601,15 @@ struct FluidWaveSim {
     float step_accum = 0.0f;
     std::string question;
     std::string pos_valve_label;
+    std::string token_note;
     std::vector<uint32_t> q_content_wids;
     std::vector<uint8_t>  q_content_pos;
+
+    // Sphere 0 (96 US-KB Chars) <-> Token Sponge Shell <-> Sphere 1 (Words)
+    std::vector<uint32_t> in_char_ids;
+    std::vector<std::vector<Vec3>> in_char_rays;
+    std::vector<gllm::CharEmitStep> char_emit_steps;
+    std::vector<std::vector<Vec3>> out_char_rays;
 
     std::vector<gllm::CandidateFluidRow> candidates;
     std::vector<uint32_t> cand_anchor_wids;
@@ -645,6 +653,7 @@ public:
 
     std::vector<float> h_porosity;
     std::vector<Vec3>  h_flow;
+    gllm::TokenSponge  token_sponge;
     SyntacticSphere    syntax;
 
     std::vector<AnswerNode> answers;
@@ -679,11 +688,13 @@ public:
         dyn_word_to_ans.clear(); dyn_word_tot.clear();
         opener_to_ans_pos.clear();
         log_hits.clear(); acc_ml.clear(); acc_mask.clear(); touched_aids.clear();
+        token_sponge.clear();
         syntax = SyntacticSphere{};
         qa_indexed = 0;
     }
 
-    bool load_sponge_bin(const std::string& path, uint32_t expected_num_words) {
+    bool load_sponge_bin(const std::string& path, const Lexicon& lex) {
+        uint32_t expected_num_words = lex.num_words;
         std::ifstream ifs(path, std::ios::binary);
         if (!ifs) return false;
         char magic[4] = {};
@@ -770,9 +781,23 @@ public:
         }
         acc_ml.assign(answers.size(), 0.0f);
         acc_mask.assign(answers.size(), 0u);
+
+        // Carve Sphere 0 <-> Sphere 1 Token Sponge Shell directly from loaded active words & answers!
+        for (const auto& w : widx) {
+            if (w.wid < lex.num_words) token_sponge.carve_word_spelling(w.wid, lex.id_to_word[w.wid]);
+        }
+        size_t char_sample = std::min<size_t>(answers.size(), 60000u);
+        size_t stride = std::max<size_t>(1u, answers.size() / std::max<size_t>(1u, char_sample));
+        for (size_t i = 0; i < answers.size(); i += stride) {
+            token_sponge.carve_text_chars(answers[i].text);
+        }
+
         std::cout << "[SPONGE] Loaded binary CSR sponge (" << qa_indexed << " Q&As, "
                   << answers.size() << " answer basins, " << csr_edges.size()
                   << " channels, " << syntax.total_transitions << " syntax transitions)\n";
+        std::cout << "[TOKEN]  Carved Token Sponge Shell (" << token_sponge.carved_words.size()
+                  << " spelled words, " << token_sponge.total_token_tunnels << " Char<->Word pores, "
+                  << token_sponge.total_char_flows << " char flows)\n";
         return true;
     }
 
@@ -841,6 +866,10 @@ public:
         }
         syntax.learn_utterance(lex, q_text);
         syntax.learn_utterance(lex, a_text);
+        token_sponge.carve_text_chars(q_text);
+        token_sponge.carve_text_chars(a_text);
+        for (const auto& t : q_toks) if (t.word_id < lex.num_words) token_sponge.carve_word_spelling(t.word_id, lex.id_to_word[t.word_id]);
+        for (const auto& t : a_toks) if (t.word_id < lex.num_words) token_sponge.carve_word_spelling(t.word_id, lex.id_to_word[t.word_id]);
         qa_indexed++;
     }
 
@@ -972,27 +1001,48 @@ public:
     }
 
     // =========================================================================
-    // 100% PURE, ZERO-LEVER, ZERO-PENALTY 4-SPHERE FLUID WAVE!
+    // 100% PURE, ZERO-LEVER 5-SPHERE DUAL-SPONGE FLUID WAVE!
+    //   - Sphere 0 (R=1.24)  : 96 US-KB Character Sphere (inward & outward!)
+    //   - Token Sponge Shell : Carved Char <-> Word encoding & decoding
     //   - Sphere 2 POS Valve : Pure learned fraction (v_counts[p] / v_tot)
-    //   - Sphere 1->4 Split  : Pure mass conservation across EVERY word in Q
-    //                          (1000 mL * count / total_word_count — ZERO stopwords!)
-    //   - Sphere 4 Collision : Pure water addition (ZERO heuristic multipliers!)
-    //   - Sphere 3 Output    : Raw winning sponge basin (ZERO penalties/rewriting!)
+    //   - Sphere 4 Core      : Exact zero-parameter Bayes multi-drop collision
+    //   - Sphere 3 Output    : Raw winning basin decoded char-by-char to Sphere 0!
     // =========================================================================
     FluidWaveSim launch_fluid_wave(const Lexicon& lex,
+                                   const std::array<Vec3, gllm::kNumCharNodes>& char_hubs,
                                    const std::array<Vec3, gllm::kNumPosClusters>& pos_hubs,
                                    const std::array<Vec3, gllm::kNumSynNodes>& syn_hubs,
                                    const std::string& q_text) {
         FluidWaveSim sim;
         sim.question = q_text;
-        auto q_toks = lex.tokenize(q_text);
-        if (q_toks.empty() || answers.empty()) return sim;
+        // 0. Sphere 0 (96 US Keyboard Chars) -> Token Sponge Shell -> Sphere 1 Words!
+        auto enc_toks = token_sponge.encode_input_from_chars(q_text, lex);
+        if (enc_toks.empty() || answers.empty()) return sim;
+
+        // Build inward Character Sphere (1.24) -> Token Sponge (1.12) -> Word Sphere (1.00) rays!
+        for (const auto& et : enc_toks) {
+            Vec3 w_pt = word_outer_xyz(et.word_id, lex.num_words);
+            if (et.typo_fixed) {
+                if (!sim.token_note.empty()) sim.token_note += ", ";
+                sim.token_note += et.raw_chars + "->" + et.resolved_word;
+            }
+            for (uint32_t cid : et.char_ids) {
+                sim.in_char_ids.push_back(cid);
+                Vec3 c_pt = char_hubs[cid % gllm::kNumCharNodes];
+                Vec3 tok_mid = normalize(c_pt * 0.55f + w_pt * 0.45f) * gllm::kTokSpongeR;
+                sim.in_char_rays.push_back({c_pt, tok_mid, w_pt});
+            }
+        }
+        // Also record non-alphanumeric input chars (spaces, ?, @, #, etc.) on Sphere 0
+        for (char c : q_text) {
+            if (!std::isalnum(static_cast<unsigned char>(c))) sim.in_char_ids.push_back(gllm::char_to_node_id(c));
+        }
 
         // 1. 100% PURE LEARNED Sphere-2 POS Valve (raw fraction, ZERO bias levers!)
         std::array<double, gllm::kNumPosClusters> v_counts{};
         double v_tot = 0.0;
-        for (size_t k = 0; k < std::min<size_t>(2, q_toks.size()); ++k) {
-            auto it = opener_to_ans_pos.find(q_toks[k].word_id);
+        for (size_t k = 0; k < std::min<size_t>(2, enc_toks.size()); ++k) {
+            auto it = opener_to_ans_pos.find(enc_toks[k].word_id);
             if (it == opener_to_ans_pos.end()) continue;
             double wt = (k == 0) ? 2.0 : 1.0;
             for (uint32_t p = 0; p < gllm::kNumPosClusters; ++p) {
@@ -1010,7 +1060,7 @@ public:
         {
             const auto& pmeta = gllm::pos_cluster_meta();
             char vbuf[64];
-            std::snprintf(vbuf, sizeof(vbuf), "PURE SPONGE: %s (%.0f%%)", pmeta[top_vpos].name, top_vfrac * 100.0);
+            std::snprintf(vbuf, sizeof(vbuf), "%s (%.0f%%)", pmeta[top_vpos].name, top_vfrac * 100.0);
             sim.pos_valve_label = vbuf;
         }
 
@@ -1018,7 +1068,7 @@ public:
         struct ActiveDropWord { uint32_t wid; uint8_t pos; double total_cnt; };
         std::vector<ActiveDropWord> active_words;
         std::unordered_set<uint32_t> seen_w;
-        for (const auto& t : q_toks) {
+        for (const auto& t : enc_toks) {
             if (!seen_w.insert(t.word_id).second) continue;
             uint64_t tot = 0;
             if (t.word_id < csr_words.size()) tot += csr_words[t.word_id].total_count;
@@ -1026,9 +1076,9 @@ public:
             if (itd != dyn_word_tot.end()) tot += itd->second;
             if (tot == 0) continue;
             if (active_words.size() < 24) {
-                active_words.push_back({t.word_id, t.pos, static_cast<double>(tot)});
+                active_words.push_back({t.word_id, t.pos_id, static_cast<double>(tot)});
                 sim.q_content_wids.push_back(t.word_id);
-                sim.q_content_pos.push_back(t.pos);
+                sim.q_content_pos.push_back(t.pos_id);
             }
         }
         const uint32_t K = static_cast<uint32_t>(active_words.size());
@@ -1210,14 +1260,30 @@ public:
             }
         }
 
-        // 6. 100% RAW, ZERO-PENALTY SPONGE OUTPUT VIA SPHERE 3!
+        // 6. 100% RAW, ZERO-PENALTY SPONGE OUTPUT VIA SPHERE 3 -> TOKEN SPONGE -> SPHERE 0 CHARS!
         const auto& win_ans = answers[ranked[0].aid];
         sim.syn_cascade = syntax.emit_raw_sponge_answer(lex, win_ans.text);
+        std::vector<uint8_t> word_syn_tags;
+        word_syn_tags.reserve(sim.syn_cascade.word_steps.size());
         for (const auto& ws : sim.syn_cascade.word_steps) {
             Vec3 sh = syn_hubs[ws.syn_id % gllm::kNumSynNodes];
             Vec3 ph = pos_hubs[ws.pos_id % gllm::kNumPosClusters];
             Vec3 wo = word_outer_xyz(ws.word_id, lex.num_words);
             sim.syn_cascade_rays.push_back({sh, ph, wo});
+            word_syn_tags.push_back(ws.syn_id);
+        }
+        sim.char_emit_steps = token_sponge.decode_output_to_chars(win_ans.text, lex, word_syn_tags);
+        sim.out_char_rays.reserve(sim.char_emit_steps.size());
+        for (const auto& cs : sim.char_emit_steps) {
+            Vec3 c_pt = char_hubs[cs.char_id % gllm::kNumCharNodes];
+            if (cs.word_id != 0xFFFFFFFFu) {
+                Vec3 w_pt = word_outer_xyz(cs.word_id, lex.num_words);
+                Vec3 tok_mid = normalize(w_pt * 0.45f + c_pt * 0.55f) * gllm::kTokSpongeR;
+                sim.out_char_rays.push_back({w_pt, tok_mid, c_pt});
+            } else {
+                Vec3 tok_mid = normalize(c_pt) * gllm::kTokSpongeR;
+                sim.out_char_rays.push_back({tok_mid, c_pt});
+            }
         }
         return sim;
     }
@@ -1269,7 +1335,7 @@ int main(int argc, char** argv) {
     std::string auto_ask = "What is the speed of light?";
     int warmup_qa = 120;
     bool index_all = true;
-    float cam_dist = 2.62f;
+    float cam_dist = 3.25f;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1401,20 +1467,26 @@ int main(int argc, char** argv) {
     CUgraphicsResource cu_sponge_res = nullptr;
     CU_CHECK(cuGraphicsGLRegisterBuffer(&cu_sponge_res, sponge_vbo, CU_GRAPHICS_REGISTER_FLAGS_WRITE_DISCARD));
 
-    // 6. 4 Concentric Sphere Wireframes (1.00 Words, 0.80 POS, 0.64 Syntax, 0.52 Sponge)
+    // 6. 5 Concentric Sphere Wireframes (1.24 Chars, 1.12 Token Sponge, 1.00 Words, 0.80 POS, 0.64 Syntax, 0.52 Core)
     GLuint bg_vao = 0, hud_vao = 0, wire_vao = 0, wire_vbo = 0, ray_vao = 0, ray_vbo = 0, spr_vao = 0, spr_vbo = 0;
     glGenVertexArrays(1, &bg_vao); glGenVertexArrays(1, &hud_vao);
     glGenVertexArrays(1, &wire_vao); glGenBuffers(1, &wire_vbo);
     glGenVertexArrays(1, &ray_vao);  glGenBuffers(1, &ray_vbo);
     glGenVertexArrays(1, &spr_vao);  glGenBuffers(1, &spr_vbo);
 
-    std::vector<LineVert> w_outer, w_pos, w_syn, w_sp, all_wires;
+    std::vector<LineVert> w_chars, w_tok, w_outer, w_pos, w_syn, w_sp, all_wires;
+    add_wire_sphere(w_chars, gllm::kCharSphereR, 0.52f, 0.78f, 1.00f, 0.16f, 6, 72); // Sphere 0: 96 US-KB Character Sphere
+    add_wire_sphere(w_tok,   gllm::kTokSpongeR,  0.76f, 0.48f, 1.00f, 0.08f, 4, 56); // Token Sponge Shell (between Chars & Words)
     add_wire_sphere(w_outer, 1.00f, 0.20f, 0.48f, 0.78f, 0.12f, 6, 64);
     add_wire_sphere(w_pos,   0.80f, 0.24f, 0.68f, 0.92f, 0.14f, 5, 56);
-    add_wire_sphere(w_syn,   0.64f, 0.22f, 0.96f, 0.68f, 0.22f, 5, 56); // Distinct glowing mint-emerald Syntactic Sphere!
+    add_wire_sphere(w_syn,   0.64f, 0.22f, 0.96f, 0.68f, 0.22f, 5, 56);
     add_wire_sphere(w_sp,    0.52f, 0.95f, 0.68f, 0.28f, 0.14f, 4, 48);
 
-    uint32_t off_outer = 0, cnt_outer = static_cast<uint32_t>(w_outer.size());
+    uint32_t off_chars = 0, cnt_chars = static_cast<uint32_t>(w_chars.size());
+    all_wires.insert(all_wires.end(), w_chars.begin(), w_chars.end());
+    uint32_t off_tok   = static_cast<uint32_t>(all_wires.size()), cnt_tok = static_cast<uint32_t>(w_tok.size());
+    all_wires.insert(all_wires.end(), w_tok.begin(), w_tok.end());
+    uint32_t off_outer = static_cast<uint32_t>(all_wires.size()), cnt_outer = static_cast<uint32_t>(w_outer.size());
     all_wires.insert(all_wires.end(), w_outer.begin(), w_outer.end());
     uint32_t off_pos = static_cast<uint32_t>(all_wires.size()), cnt_pos = static_cast<uint32_t>(w_pos.size());
     all_wires.insert(all_wires.end(), w_pos.begin(), w_pos.end());
@@ -1453,9 +1525,11 @@ int main(int argc, char** argv) {
     GLuint line_prog = link_program(kLineVertSrc,   kLineFragSrc);
     GLuint hud_prog  = link_program(kHudVertSrc,    kHudFragSrc);
 
-    // 7. Hubs & Simulation State
-    auto pos_hubs = build_sphere_hubs<gllm::kNumPosClusters>(0.80f, 0.0f);
-    auto syn_hubs = build_sphere_hubs<gllm::kNumSynNodes>(0.64f, 0.75f);
+    // 7. Hubs & Simulation State (5 Concentric Spheres!)
+    auto char_hubs = build_sphere_hubs<gllm::kNumCharNodes>(gllm::kCharSphereR, 0.35f);
+    auto pos_hubs  = build_sphere_hubs<gllm::kNumPosClusters>(0.80f, 0.0f);
+    auto syn_hubs  = build_sphere_hubs<gllm::kNumSynNodes>(0.64f, 0.75f);
+    std::array<float, gllm::kNumCharNodes> char_activity{};
 
     SpongeEngine sponge;
     gllm::TalkSidebarHUD hud;
@@ -1496,9 +1570,10 @@ int main(int argc, char** argv) {
     };
 
     auto start_fluid_wave = [&](const std::string& q_txt) {
-        fluid_sim = sponge.launch_fluid_wave(lex, pos_hubs, syn_hubs, q_txt);
+        fluid_sim = sponge.launch_fluid_wave(lex, char_hubs, pos_hubs, syn_hubs, q_txt);
         hst.fluid_wave_active = fluid_sim.active;
         hst.pos_valve_label   = fluid_sim.pos_valve_label;
+        hst.token_note        = fluid_sim.token_note;
         hst.wave_step         = 0;
         hst.wave_max_steps    = fluid_sim.max_steps;
         hst.candidates        = fluid_sim.candidates;
@@ -1510,6 +1585,12 @@ int main(int argc, char** argv) {
         hst.spoken_sentence.clear();
         hst.spoken_words_shown = 0;
         hst.spoken_words_total = static_cast<uint32_t>(fluid_sim.syn_cascade.word_steps.size());
+        hst.chars_emitted      = 0;
+        hst.chars_total        = static_cast<uint32_t>(fluid_sim.char_emit_steps.size());
+
+        for (uint32_t cid : fluid_sim.in_char_ids) {
+            if (cid < gllm::kNumCharNodes) char_activity[cid] = 1.0f;
+        }
 
         CU_CHECK(cuMemsetD32_v2(d_fluid_a, 0u, kTotalVox));
         CU_CHECK(cuMemsetD32_v2(d_fmask_a, 0u, kTotalVox));
@@ -1568,17 +1649,21 @@ int main(int argc, char** argv) {
     };
 
     auto index_all_data = [&]() {
-        if (!sponge_path.empty() && sponge.load_sponge_bin(sponge_path, lex.num_words)) {
+        if (!sponge_path.empty() && sponge.load_sponge_bin(sponge_path, lex)) {
             hst.qa_processed    = sponge.qa_indexed;
             hst.total_qa_pairs  = sponge.qa_indexed;
             hst.total_syn_sents = sponge.syntax.qa_trained;
             hst.syn_transitions = sponge.syntax.total_transitions;
+            hst.token_tunnels   = sponge.token_sponge.total_token_tunnels;
+            hst.char_flows      = sponge.token_sponge.total_char_flows;
         } else {
             for (const auto& qa : qa_pairs) sponge.index_qa_channels(lex, qa.q, qa.a, 1u);
             hst.qa_processed    = sponge.qa_indexed;
             hst.total_qa_pairs  = sponge.qa_indexed;
             hst.total_syn_sents = sponge.syntax.qa_trained;
             hst.syn_transitions = sponge.syntax.total_transitions;
+            hst.token_tunnels   = sponge.token_sponge.total_token_tunnels;
+            hst.char_flows      = sponge.token_sponge.total_char_flows;
             std::cout << "[SPONGE] Indexed " << sponge.qa_indexed << " Q&As (" << sponge.answers.size()
                       << " answer basins) & learned " << sponge.syntax.total_transitions << " syntactic transitions.\n";
         }
@@ -1599,6 +1684,8 @@ int main(int argc, char** argv) {
         hst.total_qa_pairs  = sponge.qa_indexed;
         hst.total_syn_sents = sponge.syntax.qa_trained;
         hst.syn_transitions = sponge.syntax.total_transitions;
+        hst.token_tunnels   = sponge.token_sponge.total_token_tunnels;
+        hst.char_flows      = sponge.token_sponge.total_char_flows;
     }
 
     if (!auto_ask.empty()) {
@@ -1611,7 +1698,7 @@ int main(int argc, char** argv) {
 
     float cam_yaw = 0.52f, cam_pitch = 0.26f, shell_alpha = 0.20f;
     bool dragging = false, auto_rot = true;
-    bool show_words = true, show_pos = true, show_syn = true, show_sponge = true, show_rays = true;
+    bool show_chars = true, show_words = true, show_pos = true, show_syn = true, show_sponge = true, show_rays = true;
 
     uint64_t prev_ticks = SDL_GetPerformanceCounter();
     const double perf_freq = static_cast<double>(SDL_GetPerformanceFrequency());
@@ -1641,19 +1728,36 @@ int main(int argc, char** argv) {
             const auto& cand = hst.candidates[ci];
             fluid_sim.syn_cascade = sponge.syntax.emit_raw_sponge_answer(lex, cand.answer);
             fluid_sim.syn_cascade_rays.clear();
+            std::vector<uint8_t> word_syn_tags;
             for (const auto& ws : fluid_sim.syn_cascade.word_steps) {
                 Vec3 sh = syn_hubs[ws.syn_id % gllm::kNumSynNodes];
                 Vec3 ph = pos_hubs[ws.pos_id % gllm::kNumPosClusters];
                 Vec3 wo = word_outer_xyz(ws.word_id, lex.num_words);
                 fluid_sim.syn_cascade_rays.push_back({sh, ph, wo});
+                word_syn_tags.push_back(ws.syn_id);
                 hst.syn_activity[ws.syn_id % gllm::kNumSynNodes] = 1.0f;
                 hst.pos_activity[ws.pos_id % gllm::kNumPosClusters] = 1.0f;
                 pending_word_flashes.push_back({ws.word_id, -1.10f});
+            }
+            fluid_sim.char_emit_steps = sponge.token_sponge.decode_output_to_chars(cand.answer, lex, word_syn_tags);
+            fluid_sim.out_char_rays.clear();
+            for (const auto& cs : fluid_sim.char_emit_steps) {
+                Vec3 c_pt = char_hubs[cs.char_id % gllm::kNumCharNodes];
+                char_activity[cs.char_id % gllm::kNumCharNodes] = 1.0f;
+                if (cs.word_id != 0xFFFFFFFFu) {
+                    Vec3 w_pt = word_outer_xyz(cs.word_id, lex.num_words);
+                    Vec3 tok_mid = normalize(w_pt * 0.45f + c_pt * 0.55f) * gllm::kTokSpongeR;
+                    fluid_sim.out_char_rays.push_back({w_pt, tok_mid, c_pt});
+                } else {
+                    fluid_sim.out_char_rays.push_back({normalize(c_pt) * gllm::kTokSpongeR, c_pt});
+                }
             }
             hst.syn_path_str       = fluid_sim.syn_cascade.path_label;
             hst.spoken_sentence    = fluid_sim.syn_cascade.full_sentence;
             hst.spoken_words_total = static_cast<uint32_t>(fluid_sim.syn_cascade.word_steps.size());
             hst.spoken_words_shown = hst.spoken_words_total;
+            hst.chars_total        = static_cast<uint32_t>(fluid_sim.char_emit_steps.size());
+            hst.chars_emitted      = hst.chars_total;
             char sbuf[160];
             std::snprintf(sbuf, sizeof(sbuf), "SELECTED #%u: '%s' (%.1f mL, %u/%u drops)",
                           ci + 1u, cand.answer.c_str(), cand.current_ml,
@@ -1766,6 +1870,7 @@ int main(int argc, char** argv) {
                             break;
                         case SDLK_EQUALS: case SDLK_PLUS:  hst.stream_rate = std::min(30.0f, hst.stream_rate * 1.45f); break;
                         case SDLK_MINUS: hst.stream_rate = std::max(0.15f, hst.stream_rate / 1.45f); break;
+                        case SDLK_0: show_chars  = !show_chars; break;
                         case SDLK_1: show_words  = !show_words; break;
                         case SDLK_2: show_pos    = !show_pos; break;
                         case SDLK_3: show_syn    = !show_syn; break;
@@ -1774,7 +1879,7 @@ int main(int argc, char** argv) {
                         case SDLK_a: auto_rot    = !auto_rot; break;
                         case SDLK_UP:   shell_alpha = std::min(0.85f, shell_alpha + 0.08f); break;
                         case SDLK_DOWN: shell_alpha = std::max(0.00f, shell_alpha - 0.08f); break;
-                        case SDLK_r: cam_yaw = 0.52f; cam_pitch = 0.26f; cam_dist = 2.62f; break;
+                        case SDLK_r: cam_yaw = 0.52f; cam_pitch = 0.26f; cam_dist = 3.25f; break;
                         case SDLK_x:
                             sponge.clear(); history.clear(); has_current = false;
                             fluid_sim.active = false; hst.fluid_wave_active = false;
@@ -1792,6 +1897,7 @@ int main(int argc, char** argv) {
         }
 
         // 8. Advance Simulation
+        for (float& ca : char_activity)    ca = std::max(0.0f, ca - static_cast<float>(dt) * 0.90f);
         for (float& pa : hst.pos_activity) pa = std::max(0.0f, pa - static_cast<float>(dt) * 0.85f);
         for (float& sa : hst.syn_activity) sa = std::max(0.0f, sa - static_cast<float>(dt) * 0.85f);
 
@@ -1888,30 +1994,33 @@ int main(int argc, char** argv) {
                 hst.fluid_summary = sbuf;
             }
 
-            // Stage 2 (wave_t >= 0.42): Syntactic Sphere Cascade emits full natural sentence word-by-word!
+            // Stage 2 (wave_t >= 0.42): Syntactic Sphere -> Token Sponge -> Sphere 0 Character-by-Character Emission!
+            const auto& cs_list = fluid_sim.char_emit_steps;
             const auto& ws = fluid_sim.syn_cascade.word_steps;
-            if (wave_t >= 0.42f && !ws.empty()) {
+            if (wave_t >= 0.42f && !cs_list.empty()) {
                 float st_t = std::clamp((wave_t - 0.42f) / 0.52f, 0.0f, 1.0f);
-                uint32_t target_words = std::max<uint32_t>(1u, static_cast<uint32_t>(std::ceil(st_t * ws.size())));
-                target_words = std::min<uint32_t>(target_words, static_cast<uint32_t>(ws.size()));
-                if (target_words > hst.spoken_words_shown) {
-                    for (uint32_t wi = hst.spoken_words_shown; wi < target_words; ++wi) {
-                        hst.syn_activity[ws[wi].syn_id % gllm::kNumSynNodes] = 1.0f;
-                        hst.pos_activity[ws[wi].pos_id % gllm::kNumPosClusters] = 1.0f;
-                        pending_word_flashes.push_back({ws[wi].word_id, -0.95f}); // Mint-emerald spoken word glow!
+                uint32_t target_chars = std::max<uint32_t>(1u, static_cast<uint32_t>(std::ceil(st_t * cs_list.size())));
+                target_chars = std::min<uint32_t>(target_chars, static_cast<uint32_t>(cs_list.size()));
+                if (target_chars > hst.chars_emitted) {
+                    for (uint32_t ci = hst.chars_emitted; ci < target_chars; ++ci) {
+                        const auto& ce = cs_list[ci];
+                        if (ce.char_id < gllm::kNumCharNodes) char_activity[ce.char_id] = 1.0f;
+                        if (ce.word_id != 0xFFFFFFFFu) {
+                            hst.syn_activity[ce.syn_id % gllm::kNumSynNodes] = 1.0f;
+                            hst.pos_activity[ce.pos_id % gllm::kNumPosClusters] = 1.0f;
+                            pending_word_flashes.push_back({ce.word_id, -0.95f});
+                        }
                     }
-                    hst.spoken_words_shown = target_words;
+                    hst.chars_emitted = target_chars;
                 }
+                hst.spoken_words_shown = ws.empty() ? 0u : std::min<uint32_t>(
+                    static_cast<uint32_t>(ws.size()),
+                    std::max<uint32_t>(1u, static_cast<uint32_t>(std::ceil(st_t * ws.size()))));
                 std::string partial;
-                for (uint32_t wi = 0; wi < hst.spoken_words_shown; ++wi) {
-                    if (wi > 0) partial += " ";
-                    partial += ws[wi].word_text;
-                }
-                if (hst.spoken_words_shown >= ws.size()) {
-                    partial += ".";
-                    hst.syn_activity[gllm::kSynClauseDecl] = 1.0f;
-                }
-                hst.spoken_sentence = partial;
+                partial.reserve(hst.chars_emitted);
+                for (uint32_t ci = 0; ci < hst.chars_emitted; ++ci) partial.push_back(cs_list[ci].ch);
+                if (hst.chars_emitted >= cs_list.size()) hst.syn_activity[gllm::kSynClauseDecl] = 1.0f;
+                hst.spoken_sentence = std::move(partial);
             }
         }
 
@@ -1953,9 +2062,40 @@ int main(int argc, char** argv) {
         CU_CHECK(cuEventElapsedTime(&hst.cuda_ms, ev_s, ev_e));
         hst.carved_voxels = emitted_sponge_verts;
 
-        // 10. Build Live 3D Rays, Hubs, Learned Syntactic Arcs & Spoken Cascade
+        // 10. Build Live 3D Rays, Hubs, Learned Token/Syntactic Arcs & Char-by-Char Output
         std::vector<LineVert> ray_lines;
         std::vector<SpriteVert> sprites;
+
+        // Sphere 0: 96 Standard US Keyboard Character Nodes (R = 1.24) + Carved Token Sponge Web!
+        if (show_chars) {
+            const auto& cmeta = gllm::char_node_meta();
+            for (uint32_t i = 0; i < gllm::kNumCharNodes; ++i) {
+                float act = char_activity[i];
+                const auto& p = char_hubs[i];
+                const auto& m = cmeta[i];
+                sprites.push_back({p.x, p.y, p.z, 6.0f + act * 14.0f, m.r, m.g, m.b, 0.55f + act * 0.45f});
+            }
+            // Draw top carved Character-Bigram pores inside the Token Sponge Shell (R = 1.16)
+            uint64_t max_cb = 1;
+            for (uint32_t a = 0; a < gllm::kNumCharNodes; ++a)
+                for (uint32_t b = 0; b < gllm::kNumCharNodes; ++b)
+                    max_cb = std::max(max_cb, sponge.token_sponge.char_bigram[a][b]);
+            uint64_t cb_thresh = std::max<uint64_t>(10u, max_cb / 12u);
+            for (uint32_t a = 0; a < gllm::kNumCharNodes; ++a) {
+                for (uint32_t b = 0; b < gllm::kNumCharNodes; ++b) {
+                    uint64_t cval = sponge.token_sponge.char_bigram[a][b];
+                    if (a == b || cval < cb_thresh) continue;
+                    float w = static_cast<float>(std::log(1.0 + cval) / std::log(1.0 + max_cb));
+                    float alpha = 0.06f + 0.18f * w;
+                    Vec3 p0 = char_hubs[a], p1 = char_hubs[b];
+                    Vec3 mid = normalize(p0 + p1) * gllm::kTokSpongeR;
+                    ray_lines.push_back({p0.x, p0.y, p0.z, 0.62f, 0.52f, 1.00f, alpha});
+                    ray_lines.push_back({mid.x, mid.y, mid.z, 0.62f, 0.52f, 1.00f, alpha * 1.25f});
+                    ray_lines.push_back({mid.x, mid.y, mid.z, 0.62f, 0.52f, 1.00f, alpha * 1.25f});
+                    ray_lines.push_back({p1.x, p1.y, p1.z, 0.62f, 0.52f, 1.00f, alpha});
+                }
+            }
+        }
 
         // Sphere 2: 12 POS Cluster Hubs (R = 0.80)
         if (show_pos) {
@@ -2016,6 +2156,13 @@ int main(int argc, char** argv) {
         if (show_rays) {
             if (fluid_sim.active) {
                 float wt = static_cast<float>(fluid_sim.step) / static_cast<float>(fluid_sim.max_steps);
+                // Sphere 0 (Chars 1.24) -> Token Sponge (1.12) -> Sphere 1 (Words 1.00) Inward Rays!
+                if (show_chars) {
+                    float in_p = std::min(1.0f, wt * 3.5f);
+                    for (const auto& cr : fluid_sim.in_char_rays) {
+                        append_poly(cr, 0.32f, 0.88f, 1.00f, 0.55f, in_p, wt < 0.35f, 7.5f);
+                    }
+                }
                 for (const auto& br : fluid_sim.branches) {
                     bool is_win = (br.cand_idx == 0);
                     float r = is_win ? 1.00f : (br.recombined ? 0.96f : 0.14f);
@@ -2042,6 +2189,14 @@ int main(int argc, char** argv) {
                     }
                     for (uint32_t wi = 0; wi < hst.spoken_words_shown && wi < fluid_sim.syn_cascade_rays.size(); ++wi) {
                         append_poly(fluid_sim.syn_cascade_rays[wi], 0.30f, 1.00f, 0.78f, 0.92f, 1.0f, false);
+                    }
+                    // Sphere 1 (Words 1.00) -> Token Sponge (1.12) -> Sphere 0 (Chars 1.24) Outward Emission Rays!
+                    if (show_chars && hst.chars_emitted > 0) {
+                        uint32_t start_c = hst.chars_emitted > 36u ? (hst.chars_emitted - 36u) : 0u;
+                        for (uint32_t ci = start_c; ci < hst.chars_emitted && ci < fluid_sim.out_char_rays.size(); ++ci) {
+                            float recency = static_cast<float>(ci - start_c + 1u) / static_cast<float>(hst.chars_emitted - start_c + 1u);
+                            append_poly(fluid_sim.out_char_rays[ci], 1.00f, 0.88f, 0.34f, 0.28f + 0.65f * recency, 1.0f, ci + 1u == hst.chars_emitted, 9.5f);
+                        }
                     }
                 }
                 // Candidate Answer Orbs on Outer Sphere
@@ -2100,11 +2255,15 @@ int main(int argc, char** argv) {
         glEnable(GL_DEPTH_TEST);
         glDepthMask(GL_FALSE);
 
-        // 4 Concentric Sphere Wireframes
+        // 5 Concentric Sphere Wireframes (Chars 1.24, Token Sponge 1.12, Words 1.00, POS 0.80, Syntax 0.64, Core 0.52)
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glUseProgram(line_prog);
         glUniformMatrix4fv(glGetUniformLocation(line_prog, "uMVP"), 1, GL_FALSE, mvp.m);
         glBindVertexArray(wire_vao);
+        if (show_chars)  {
+            glDrawArrays(GL_LINES, static_cast<GLint>(off_chars), static_cast<GLsizei>(cnt_chars));
+            glDrawArrays(GL_LINES, static_cast<GLint>(off_tok),   static_cast<GLsizei>(cnt_tok));
+        }
         if (show_words)  glDrawArrays(GL_LINES, static_cast<GLint>(off_outer), static_cast<GLsizei>(cnt_outer));
         if (show_pos)    glDrawArrays(GL_LINES, static_cast<GLint>(off_pos),   static_cast<GLsizei>(cnt_pos));
         if (show_syn)    glDrawArrays(GL_LINES, static_cast<GLint>(off_syn),   static_cast<GLsizei>(cnt_syn));

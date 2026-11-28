@@ -83,6 +83,11 @@ struct TalkHudState {
     uint32_t carved_voxels     = 0;
     uint32_t total_voxels      = 128u * 128u * 128u;
     uint64_t syn_transitions   = 0;
+    uint64_t token_tunnels     = 0;
+    uint64_t char_flows        = 0;
+    uint32_t chars_emitted     = 0;
+    uint32_t chars_total       = 0;
+    std::string token_note; // e.g. typo auto-resolved via Token Sponge!
     float    cuda_ms           = 0.0f;
     float    fps               = 0.0f;
     float    stream_rate       = 0.75f;
@@ -119,6 +124,7 @@ struct TalkHudState {
 
     std::vector<CandidateFluidRow> candidates;
     uint32_t selected_cand = 0;
+    std::array<float, 4>               char_grp_activity{}; // a-z, A-Z, 0-9, SYM
     std::array<float, kNumPosClusters> pos_activity{};
     std::array<float, kNumSynNodes>    syn_activity{};
 };
@@ -211,25 +217,30 @@ public:
         fill_rect(0, 0, kPanelW, kPanelH, 9, 14, 26, 255);
         for (int y = 0; y < kPanelH; ++y) put_px(kPanelW - 1, y, 36, 62, 98, 255);
 
-        // Title Banner
+        // Title Banner (5-Sphere Dual-Sponge Architecture!)
         fill_rect(0, 0, kPanelW - 1, 44, 14, 24, 46, 255);
-        draw_text(16, 8, "GLLM 4-SPHERE TALK", 110, 228, 255, 2);
-        draw_text(16, 28, "WORDS(1.0) -> POS(0.80) -> SYNTAX(0.64) -> SPONGE(0.52)", 142, 198, 228, 1);
+        draw_text(16, 8, "GLLM 5-SPHERE TALK", 110, 228, 255, 2);
+        draw_text(16, 28, "0:CHARS(1.24)<->TOK<->1:WORDS->2:POS->3:SYN->4:CORE", 142, 220, 242, 1);
 
-        // 4-Sphere Telemetry Card
+        // 5-Sphere Dual-Sponge Telemetry Card
         fill_rect(14, 50, 380, 68, 13, 21, 38, 255);
         stroke_rect(14, 50, 380, 68, 34, 58, 92);
         char buf[160];
-        std::snprintf(buf, sizeof(buf), "1.WORDS: %u | 2.POS: 12 | 3.SYNTAX: 8 Hubs", st.total_dict_words);
-        draw_text(22, 57, buf, 165, 224, 255);
-        std::snprintf(buf, sizeof(buf), "4.SPONGE: 128^3 | %u carved | CUDA %.2fms | %.0fFPS",
+        std::snprintf(buf, sizeof(buf), "0.CHARS: 96 US-KB | 1.WORDS: %u | TOK:%lluK",
+                      st.total_dict_words,
+                      static_cast<unsigned long long>(st.token_tunnels / 1000ULL));
+        draw_text(22, 57, buf, 165, 232, 255);
+        std::snprintf(buf, sizeof(buf), "4.CORE: 128^3 | %u carved | CUDA %.2fms | %.0fFPS",
                       st.carved_voxels, st.cuda_ms, st.fps);
         draw_text(22, 71, buf, 255, 204, 115);
-        std::snprintf(buf, sizeof(buf), "LEARNED: %u QAs | %llu Syntax Flows (ZERO RULES)",
-                      st.qa_processed, static_cast<unsigned long long>(st.syn_transitions));
+        std::snprintf(buf, sizeof(buf), "LEARNED: %u QAs | %llu Syntax | %llu CharFlows",
+                      st.qa_processed,
+                      static_cast<unsigned long long>(st.syn_transitions),
+                      static_cast<unsigned long long>(st.char_flows));
         draw_text(22, 85, buf, 120, 242, 188);
-        std::snprintf(buf, sizeof(buf), "VALVE  : %s",
-                      st.pos_valve_label.empty() ? "ALL POS OPEN" : st.pos_valve_label.c_str());
+        std::snprintf(buf, sizeof(buf), "VALVE: %s | OUT:%u/%u ch",
+                      st.pos_valve_label.empty() ? "ALL OPEN" : st.pos_valve_label.c_str(),
+                      st.chars_emitted, st.chars_total);
         draw_text(22, 99, buf, 255, 224, 125);
 
         // Syntactic Sphere (R=0.64) + POS Sphere (R=0.80) Live Hubs
@@ -294,7 +305,7 @@ public:
             int tw = static_cast<int>(std::strlen(lbl)) * 6;
             draw_text(r.x + (r.w - tw) / 2, r.y + (r.h - 7) / 2, lbl, 245, 250, 255);
         };
-        draw_btn(btn_ask,    "ASK (4-SPHERE)", hover_btn == 1, 215, 80, 255);
+        draw_btn(btn_ask,    "ASK (5-SPHERE)", hover_btn == 1, 215, 80, 255);
         draw_btn(btn_carve,  "CARVE Q->A",     hover_btn == 2, 240, 165, 45);
         draw_btn(btn_load89, "RELOAD SPONGE",  hover_btn == 3, 45, 205, 145);
         draw_btn(btn_stream, st.streaming ? "PAUSE STREAM" : "RESUME STREAM", hover_btn == 4, 55, 185, 245);
@@ -440,12 +451,12 @@ public:
         // Color Legend & Controls Footer
         fill_rect(14, 826, 380, 104, 11, 17, 30, 255);
         stroke_rect(14, 826, 380, 104, 32, 52, 82);
-        fill_rect(22, 834, 8, 8, 25, 215, 255);  draw_text(35, 835, "1-Drop Split Fluid (brightness = voxel weight)", 180, 228, 250);
-        fill_rect(22, 847, 8, 8, 245, 95, 235);  draw_text(35, 848, "2+ Drops RECOMBINING in Sponge (collision)", 250, 180, 255);
-        fill_rect(22, 860, 8, 8, 65, 245, 180);  draw_text(35, 861, "Syntactic Sphere Cascade (natural sentence!)", 120, 248, 200);
-        draw_text(22, 878, "1:Words 2:POS 3:Syntax 4:Sponge 5:Rays", 145, 175, 210);
+        fill_rect(22, 834, 8, 8, 25, 215, 255);  draw_text(35, 835, "Sphere 0: 96 US-KB Chars (a-z, A-Z, 0-9, SYM)", 180, 228, 250);
+        fill_rect(22, 847, 8, 8, 245, 95, 235);  draw_text(35, 848, "2+ Drops RECOMBINING in Core Knowledge Sponge", 250, 180, 255);
+        fill_rect(22, 860, 8, 8, 65, 245, 180);  draw_text(35, 861, "Token Sponge Outward Flow (Char-by-Char Output)", 120, 248, 200);
+        draw_text(22, 878, "0:Chars 1:Words 2:POS 3:Syntax 4:Core 5:Rays", 145, 175, 210);
         draw_text(22, 891, "SPACE:Stream  T:Burst  S:Step  +/-:Speed  X:Clear", 145, 175, 210);
-        draw_text(22, 904, "Up/Dn:Shell  Drag:Orbit  Scroll:Zoom  R:ResetCam", 125, 165, 205);
+        draw_text(22, 904, "Up/Dn:Shell  Drag:Orbit  Scroll:Zoom/Text  R:Reset", 125, 165, 205);
     }
 };
 

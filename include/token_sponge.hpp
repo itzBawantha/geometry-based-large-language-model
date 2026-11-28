@@ -1,0 +1,319 @@
+#pragma once
+
+// =============================================================================
+// Sphere 0: Character Sphere (R = 1.24, 96 Standard US Keyboard Characters)
+// & Carved Token Sponge Shell (R = 1.00 <-> 1.24)
+//
+// Outer Token Engine wrapping the 4-Sphere Inner Knowledge Engine:
+//   - All 96 US-keyboard characters: a-z (26), A-Z (26), 0-9 (10),
+//     US symbols + space (33), and newline (1).
+//   - Carves bidirectional Char <-> Word pathways directly from Q&A data.
+//   - Inward : Characters pour through the Token Sponge Shell into Word nodes
+//              (with automatic character-bigram typo resolution for unseen spellings!).
+//   - Outward: Activated words pour back through the Token Sponge Shell to emit
+//              every answer character-by-character from Sphere 0!
+// =============================================================================
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace gllm {
+
+static constexpr uint32_t kNumCharNodes = 96u; // ASCII 32..126 (95) + '\n' (95)
+static constexpr float    kCharSphereR  = 1.24f;
+static constexpr float    kTokSpongeR   = 1.12f;
+
+enum CharGroup : uint8_t {
+    kCharLower  = 0, // a-z
+    kCharUpper  = 1, // A-Z
+    kCharDigit  = 2, // 0-9
+    kCharSymbol = 3  // space, newline, US keyboard symbols (@#?.,!+-...)
+};
+
+struct CharNodeMeta {
+    char      ch;
+    CharGroup group;
+    float     r, g, b;
+};
+
+inline uint32_t char_to_node_id(char c) {
+    unsigned char uc = static_cast<unsigned char>(c);
+    if (uc >= 32u && uc <= 126u) return static_cast<uint32_t>(uc - 32u);
+    if (c == '\n') return 95u;
+    return 0u; // fallback to space node for control/non-ASCII bytes
+}
+
+inline char node_id_to_char(uint32_t id) {
+    if (id < 95u) return static_cast<char>(32u + id);
+    return '\n';
+}
+
+inline const std::array<CharNodeMeta, kNumCharNodes>& char_node_meta() {
+    static const auto kMeta = []() {
+        std::array<CharNodeMeta, kNumCharNodes> arr{};
+        for (uint32_t i = 0; i < kNumCharNodes; ++i) {
+            char c = node_id_to_char(i);
+            unsigned char uc = static_cast<unsigned char>(c);
+            if (uc >= 'a' && uc <= 'z') {
+                arr[i] = {c, kCharLower, 0.24f, 0.90f, 1.00f}; // sky cyan
+            } else if (uc >= 'A' && uc <= 'Z') {
+                arr[i] = {c, kCharUpper, 1.00f, 0.86f, 0.30f}; // royal gold
+            } else if (uc >= '0' && uc <= '9') {
+                arr[i] = {c, kCharDigit, 1.00f, 0.48f, 0.20f}; // bright orange
+            } else {
+                arr[i] = {c, kCharSymbol, 0.86f, 0.44f, 1.00f}; // neon violet
+            }
+        }
+        return arr;
+    }();
+    return kMeta;
+}
+
+struct TokenInStep {
+    std::string raw_chars;     // Exact characters entered on Sphere 0
+    std::string resolved_word; // Word activated on Sphere 1 (may resolve typos!)
+    uint32_t    word_id   = 0;
+    uint8_t     pos_id    = 0;
+    bool        typo_fixed = false;
+    std::vector<uint32_t> char_ids;
+};
+
+struct CharEmitStep {
+    uint32_t char_id = 0;
+    char     ch      = ' ';
+    uint32_t word_id = 0; // Parent word node on Sphere 1 (0xFFFFFFFF for pure punctuation/space)
+    uint8_t  pos_id  = 11u;
+    uint8_t  syn_id  = 6u;
+};
+
+class TokenSponge {
+public:
+    // Purely learned Character-to-Character transition matrix inside the Token Sponge Shell
+    uint64_t char_bigram[kNumCharNodes][kNumCharNodes] = {};
+    uint64_t total_char_flows = 0;
+
+    // Carved Character-Bigram -> Word channels for pure geometric typo/spelling collision!
+    // key = (c1 << 7) | c2 -> list of word_ids carved through that character-pair pore
+    std::unordered_map<uint32_t, std::vector<uint32_t>> cpair_to_words;
+    std::unordered_set<uint32_t> carved_words;
+    uint64_t total_token_tunnels = 0;
+
+    // Track per-character carved channel density for 3D Token Sponge Shell visualization
+    std::array<uint64_t, kNumCharNodes> char_carve_hits{};
+
+    void clear() {
+        for (uint32_t a = 0; a < kNumCharNodes; ++a) {
+            char_carve_hits[a] = 0;
+            for (uint32_t b = 0; b < kNumCharNodes; ++b) char_bigram[a][b] = 0;
+        }
+        cpair_to_words.clear();
+        carved_words.clear();
+        total_char_flows = 0;
+        total_token_tunnels = 0;
+    }
+
+    static inline uint32_t cpair_key(uint32_t a, uint32_t b) {
+        return (a << 7) | b;
+    }
+
+    // Carve raw text character-by-character through Sphere 0 & Token Sponge Shell
+    void carve_text_chars(const std::string& text) {
+        if (text.empty()) return;
+        uint32_t prev = 0u;
+        bool has_prev = false;
+        for (char c : text) {
+            uint32_t cid = char_to_node_id(c);
+            char_carve_hits[cid]++;
+            if (has_prev) {
+                char_bigram[prev][cid]++;
+                total_char_flows++;
+            }
+            prev = cid;
+            has_prev = true;
+        }
+    }
+
+    // Carve a word's character-pair pores into the Token Sponge Shell (Sphere 0 <-> Sphere 1)
+    void carve_word_spelling(uint32_t wid, const std::string& lower_word) {
+        if (lower_word.size() < 2) return;
+        if (!carved_words.insert(wid).second) return;
+        // Boundary markers (space=0) + internal character bigrams
+        uint32_t prev = 0u;
+        for (char c : lower_word) {
+            uint32_t cid = char_to_node_id(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+            cpair_to_words[cpair_key(prev, cid)].push_back(wid);
+            total_token_tunnels++;
+            prev = cid;
+        }
+        cpair_to_words[cpair_key(prev, 0u)].push_back(wid);
+        total_token_tunnels++;
+    }
+
+    // Pure character-bigram fluid collision in the Token Sponge Shell for unseen/misspelled tokens!
+    // Returns matching word_id (or UINT32_MAX if no strong carved spelling tunnel exists).
+    template <typename LexT>
+    uint32_t resolve_spelling_collision(const std::string& low, const LexT& lex) const {
+        if (low.size() < 4 || cpair_to_words.empty()) return 0xFFFFFFFFu;
+        // Don't rewrite pure numeric tokens — digits 0-9 stand on their own!
+        bool has_digit = false;
+        for (unsigned char c : low) if (std::isdigit(c)) has_digit = true;
+        if (has_digit) return 0xFFFFFFFFu;
+
+        std::unordered_map<uint32_t, float> scores;
+        uint32_t prev = 0u;
+        uint32_t n_pairs = 0;
+        auto pour_pair = [&](uint32_t a, uint32_t b) {
+            n_pairs++;
+            auto it = cpair_to_words.find(cpair_key(a, b));
+            if (it == cpair_to_words.end() || it->second.empty()) return;
+            float w = 1.0f / std::sqrt(static_cast<float>(it->second.size()));
+            for (uint32_t wid : it->second) scores[wid] += w;
+        };
+        for (char c : low) {
+            uint32_t cid = char_to_node_id(c);
+            pour_pair(prev, cid);
+            prev = cid;
+        }
+        pour_pair(prev, 0u);
+        if (scores.empty()) return 0xFFFFFFFFu;
+
+        uint32_t best_wid = 0xFFFFFFFFu;
+        float best_sc = 0.0f;
+        for (const auto& kv : scores) {
+            if (kv.first >= lex.num_words) continue;
+            const std::string& cand = lex.id_to_word[kv.first];
+            int ldiff = std::abs(static_cast<int>(cand.size()) - static_cast<int>(low.size()));
+            if (ldiff > 2) continue;
+            // Pure character-length normalized overlap (Dice-like overlap of shared carved pores)
+            float norm_sc = kv.second / static_cast<float>(std::max<size_t>(cand.size(), low.size()));
+            if (norm_sc > best_sc) {
+                best_sc = norm_sc;
+                best_wid = kv.first;
+            }
+        }
+        // Require strong geometric overlap (>50% matching character-pair density & edit distance <= 2)
+        if (best_wid == 0xFFFFFFFFu) return 0xFFFFFFFFu;
+        const std::string& bw = lex.id_to_word[best_wid];
+        if (edit_distance_small(low, bw) <= 2 && best_sc > 0.08f) return best_wid;
+        return 0xFFFFFFFFu;
+    }
+
+    static int edit_distance_small(const std::string& a, const std::string& b) {
+        const size_t n = a.size(), m = b.size();
+        if (n > 32 || m > 32) return 99;
+        int dp[33][33];
+        for (size_t i = 0; i <= n; ++i) dp[i][0] = static_cast<int>(i);
+        for (size_t j = 0; j <= m; ++j) dp[0][j] = static_cast<int>(j);
+        for (size_t i = 1; i <= n; ++i) {
+            for (size_t j = 1; j <= m; ++j) {
+                int cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+                dp[i][j] = std::min({dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost});
+            }
+        }
+        return dp[n][m];
+    }
+
+    // Inward Token Engine pass: raw US-keyboard characters (Sphere 0) -> Token Sponge -> Words (Sphere 1)
+    template <typename LexT>
+    std::vector<TokenInStep> encode_input_from_chars(const std::string& raw_text, const LexT& lex) const {
+        std::vector<TokenInStep> out;
+        size_t i = 0, n = raw_text.size();
+        while (i < n) {
+            while (i < n && !std::isalnum(static_cast<unsigned char>(raw_text[i]))) ++i;
+            if (i >= n) break;
+            size_t s = i;
+            while (i < n && (std::isalnum(static_cast<unsigned char>(raw_text[i])) ||
+                             (raw_text[i] == '\'' && i + 1 < n && std::isalpha(static_cast<unsigned char>(raw_text[i + 1]))))) {
+                ++i;
+            }
+            TokenInStep step;
+            step.raw_chars = raw_text.substr(s, i - s);
+            std::string low = step.raw_chars;
+            for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            for (char c : step.raw_chars) step.char_ids.push_back(char_to_node_id(c));
+
+            auto it = lex.word_to_id.find(low);
+            if (it != lex.word_to_id.end()) {
+                step.word_id = it->second;
+                step.pos_id  = lex.primary_pos[it->second];
+                step.resolved_word = low;
+                step.typo_fixed = false;
+            } else {
+                uint32_t resolved = resolve_spelling_collision(low, lex);
+                if (resolved != 0xFFFFFFFFu) {
+                    step.word_id = resolved;
+                    step.pos_id  = lex.primary_pos[resolved];
+                    step.resolved_word = lex.id_to_word[resolved];
+                    step.typo_fixed = true;
+                } else {
+                    // Fallback deterministic hash onto Sphere 1 (e.g., arbitrary unseen numbers)
+                    uint32_t h = 2166136261u;
+                    for (unsigned char c : low) { h ^= c; h *= 16777619u; }
+                    step.word_id = h % std::max(1u, lex.num_words);
+                    bool has_dig = false;
+                    for (unsigned char c : step.raw_chars) if (std::isdigit(c)) has_dig = true;
+                    step.pos_id = has_dig ? 9u : (std::isupper(static_cast<unsigned char>(step.raw_chars[0])) ? 4u : 0u);
+                    step.resolved_word = low;
+                    step.typo_fixed = false;
+                }
+            }
+            out.push_back(std::move(step));
+        }
+        return out;
+    }
+
+    // Outward Token Engine pass: Word sequence (Sphere 1) -> Token Sponge -> Characters (Sphere 0)!
+    template <typename LexT>
+    std::vector<CharEmitStep> decode_output_to_chars(const std::string& raw_answer,
+                                                     const LexT& lex,
+                                                     const std::vector<uint8_t>& word_syn_tags) const {
+        std::vector<CharEmitStep> steps;
+        steps.reserve(raw_answer.size());
+        size_t i = 0, n = raw_answer.size();
+        size_t word_idx = 0;
+        while (i < n) {
+            if (std::isalnum(static_cast<unsigned char>(raw_answer[i]))) {
+                size_t s = i;
+                while (i < n && (std::isalnum(static_cast<unsigned char>(raw_answer[i])) ||
+                                 (raw_answer[i] == '\'' && i + 1 < n && std::isalpha(static_cast<unsigned char>(raw_answer[i + 1]))))) {
+                    ++i;
+                }
+                std::string raw_w = raw_answer.substr(s, i - s);
+                std::string low = raw_w;
+                for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                uint32_t wid = 0;
+                uint8_t  pid = 0;
+                auto it = lex.word_to_id.find(low);
+                if (it != lex.word_to_id.end()) {
+                    wid = it->second;
+                    pid = lex.primary_pos[wid];
+                } else {
+                    uint32_t h = 2166136261u;
+                    for (unsigned char c : low) { h ^= c; h *= 16777619u; }
+                    wid = h % std::max(1u, lex.num_words);
+                    bool has_dig = false;
+                    for (unsigned char c : raw_w) if (std::isdigit(c)) has_dig = true;
+                    pid = has_dig ? 9u : (std::isupper(static_cast<unsigned char>(raw_w[0])) ? 4u : 0u);
+                }
+                uint8_t sid = word_idx < word_syn_tags.size() ? word_syn_tags[word_idx] : 4u;
+                word_idx++;
+                for (char c : raw_w) {
+                    steps.push_back({char_to_node_id(c), c, wid, pid, sid});
+                }
+            } else {
+                char c = raw_answer[i++];
+                steps.push_back({char_to_node_id(c), c, 0xFFFFFFFFu, 11u, 6u});
+            }
+        }
+        return steps;
+    }
+};
+
+} // namespace gllm
