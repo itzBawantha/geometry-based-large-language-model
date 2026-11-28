@@ -62,6 +62,12 @@ struct GenTriKeySpan {
 struct GenTargetEdge {
     uint32_t target_wid, count;
 };
+struct GenPhaseTargetEdge {
+    uint32_t target_wid;
+    uint32_t c_early;
+    uint32_t c_mid;
+    uint32_t c_late;
+};
 struct GenWordHitRec {
     uint32_t wid, hits;
 };
@@ -112,13 +118,17 @@ public:
     uint64_t syn_flow[8][8] = {};
     TokenSponge token_sponge;
 
-    std::vector<GenWordSpan>   q2a_idx;    // flat [num_words]
-    std::vector<GenTargetEdge> q2a_edges;
-    std::vector<GenWordSpan>   q2s_idx;    // flat [num_words]
-    std::vector<GenTargetEdge> q2s_edges;
-    std::vector<GenWordSpan>   bi_idx;     // flat [num_words], plus bos_bi_span
-    GenWordSpan                bos_bi_span{};
-    std::vector<GenTargetEdge> bi_edges;
+    std::vector<GenWordSpan>        q2a_idx;       // flat [num_words]
+    std::vector<GenTargetEdge>      q2a_edges;     // total counts (populated for both v1 & v2)
+    std::vector<GenPhaseTargetEdge> q2a_ph_edges;  // 3-phase counts (Early/Mid/Late)
+    std::vector<GenWordSpan>        q2s_idx;       // flat [num_words]
+    std::vector<GenTargetEdge>      q2s_edges;
+    std::vector<GenWordSpan>        bi_idx;        // flat [num_words], plus bos_bi_span
+    GenWordSpan                     bos_bi_span{};
+    std::vector<GenTargetEdge>      bi_edges;
+    std::vector<GenWordSpan>        a2a_idx;       // flat [num_words] directional forward history resonance
+    std::vector<GenTargetEdge>      a2a_edges;     // sorted by target_wid within each span!
+    uint32_t                        format_ver = 1;
 
     std::unordered_map<uint64_t, uint32_t> tri_map; // ((w1<<32)|w2) -> index in tri_spans
     std::vector<GenTriKeySpan> tri_spans;
@@ -144,9 +154,10 @@ public:
     void clear() {
         qa_count = 0; total_transitions = 0; total_char_flows = 0;
         token_sponge.clear();
-        q2a_idx.clear(); q2a_edges.clear();
+        q2a_idx.clear(); q2a_edges.clear(); q2a_ph_edges.clear();
         q2s_idx.clear(); q2s_edges.clear();
         bi_idx.clear(); bi_edges.clear(); bos_bi_span = {};
+        a2a_idx.clear(); a2a_edges.clear(); format_ver = 1;
         tri_map.clear(); tri_spans.clear(); tri_edges.clear();
         opener_pos.clear(); aw_hits.clear(); log_aw_hits.clear();
         acc_energy.clear(); acc_mask.clear(); touched_wids.clear();
@@ -162,9 +173,18 @@ public:
 
         GenBinHdr hdr{};
         ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-        if (!ifs || hdr.ver != 1u) return false;
+        if (!ifs || (hdr.ver != 1u && hdr.ver != 2u)) return false;
+
+        uint32_t num_a2a_words = 0;
+        uint64_t num_a2a_edges = 0;
+        if (hdr.ver == 2u) {
+            ifs.read(reinterpret_cast<char*>(&num_a2a_words), sizeof(num_a2a_words));
+            ifs.read(reinterpret_cast<char*>(&num_a2a_edges), sizeof(num_a2a_edges));
+            if (!ifs) return false;
+        }
 
         clear();
+        format_ver = hdr.ver;
         num_words = std::max(lex.num_words, hdr.num_words);
         qa_count = hdr.qa_count;
         total_transitions = hdr.total_transitions;
@@ -190,7 +210,26 @@ public:
             ifs.read(reinterpret_cast<char*>(edges_out.data()), static_cast<std::streamsize>(edges_out.size() * sizeof(GenTargetEdge)));
         };
 
-        read_word_table(hdr.num_q2a_words, hdr.num_q2a_edges, q2a_idx, q2a_edges);
+        if (hdr.ver == 2u) {
+            q2a_idx.assign(num_words, GenWordSpan{});
+            std::vector<GenWordSpan> sp(hdr.num_q2a_words);
+            ifs.read(reinterpret_cast<char*>(sp.data()), static_cast<std::streamsize>(sp.size() * sizeof(GenWordSpan)));
+            for (const auto& s : sp) if (s.wid < num_words) q2a_idx[s.wid] = s;
+            q2a_ph_edges.resize(hdr.num_q2a_edges);
+            ifs.read(reinterpret_cast<char*>(q2a_ph_edges.data()),
+                     static_cast<std::streamsize>(q2a_ph_edges.size() * sizeof(GenPhaseTargetEdge)));
+            q2a_edges.resize(hdr.num_q2a_edges);
+            for (size_t i = 0; i < q2a_ph_edges.size(); ++i) {
+                const auto& pe = q2a_ph_edges[i];
+                q2a_edges[i] = {pe.target_wid, pe.c_early + pe.c_mid + pe.c_late};
+            }
+        } else {
+            read_word_table(hdr.num_q2a_words, hdr.num_q2a_edges, q2a_idx, q2a_edges);
+            q2a_ph_edges.resize(q2a_edges.size());
+            for (size_t i = 0; i < q2a_edges.size(); ++i) {
+                q2a_ph_edges[i] = {q2a_edges[i].target_wid, q2a_edges[i].count, q2a_edges[i].count, q2a_edges[i].count};
+            }
+        }
         read_word_table(hdr.num_q2s_words, hdr.num_q2s_edges, q2s_idx, q2s_edges);
         read_word_table(hdr.num_bi_words,  hdr.num_bi_edges,  bi_idx,  bi_edges, &bos_bi_span);
 
@@ -223,6 +262,11 @@ public:
                 if (hr.wid < lex.num_words) token_sponge.carve_word_spelling(hr.wid, lex.id_to_word[hr.wid]);
             }
         }
+        if (hdr.ver == 2u && num_a2a_words > 0 && num_a2a_edges > 0) {
+            read_word_table(num_a2a_words, num_a2a_edges, a2a_idx, a2a_edges);
+        } else {
+            a2a_idx.assign(num_words, GenWordSpan{});
+        }
         // Also carve Q-word spellings into Token Sponge Shell for typo collision
         for (uint32_t w = 0; w < lex.num_words; ++w) {
             if (q2a_idx[w].edge_cnt > 0) token_sponge.carve_word_spelling(w, lex.id_to_word[w]);
@@ -232,9 +276,10 @@ public:
         acc_mask.assign(num_words, 0u);
         start_energy.assign(num_words, 0.0f);
 
-        std::cout << "[GEN-SPONGE] Loaded ZERO-TEXT-BLOB generative sponge (" << qa_count << " Q&As, 0 stored strings!)\n";
-        std::cout << "             Q->A Channels: " << q2a_edges.size() << " | Word Bigrams: " << bi_edges.size()
-                  << " | Trigrams: " << tri_edges.size() << " | Token Pores: " << token_sponge.total_token_tunnels << "\n";
+        std::cout << "[GEN-SPONGE] Loaded ZERO-TEXT-BLOB GGEN v" << format_ver << " (" << qa_count << " Q&As, 0 stored strings!)\n";
+        std::cout << "             3-Phase Q->A: " << q2a_edges.size() << " | Forward A->A: " << a2a_edges.size()
+                  << " | Bigrams: " << bi_edges.size() << " | Trigrams: " << tri_edges.size()
+                  << " | Token Pores: " << token_sponge.total_token_tunnels << "\n";
         return true;
     }
 

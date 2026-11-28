@@ -1,18 +1,14 @@
 #pragma once
 
 // =============================================================================
-// 100% GPU-Native CUDA PTX Phase 2 Generative 5-Sphere Engine (`GGEN` v1)
+// Phase 3: 100% GPU-Native 3-Way Continuous Geometric Feedback Loop (`GGEN` v2)
 //
-// Uploads the entire 89.65 MB zero-text-blob generative sponge directly into
-// NVIDIA GPU VRAM (~180 MB total) and executes:
-//   - Sphere 4 Bayes Multi-Drop Concept Collision (`gpu_bayes_concept_pour`)
-//   - Top-48 Concept Selection & Knowledge Field (`gpu_select_top48_kfield`)
-//   - Parallel <BOS> Beam Initialization (`gpu_init_beams`)
-//   - 25-Step Parallel 28-Beam Trigram/Bigram Expansion & Pruning on GPU
-//   - Final Stream Selection (`gpu_finalize_streams`)
-//
-// Host CPU ONLY converts the input string to <=24 integer word IDs and maps the
-// final <=32 winning word-ID sequences back to text via `kaikki_lexicon.bin`!
+// Evaluates EVERY candidate next token nw on the RTX A3000 GPU against:
+//   1. Question Anchor (Q): Exact Multi-Drop Bayes Intersection (drops/max_drops)
+//   2. Directional Forward History Resonance (H_t -> nw): 8-step GPU binary
+//      search over sorted a2a_fwd CSR for each beam's last 10 content words!
+//   3. 3-Phase Trajectory (Early / Mid / Late): Smoothly shifts Sphere-4 pull
+//      from Early (0-33%) -> Mid (33-67%) -> Late (67-100%) as step t advances!
 // =============================================================================
 
 #include "cuda_driver_min.hpp"
@@ -76,23 +72,25 @@ public:
     uint32_t tri_hash_mask = (1u << 20) - 1u;
 
     CUmodule   mod = nullptr;
-    CUfunction fn_pour = nullptr, fn_rec_pour = nullptr, fn_collect = nullptr, fn_top96 = nullptr;
+    CUfunction fn_pour = nullptr, fn_collect = nullptr, fn_top96 = nullptr;
     CUfunction fn_init_beams = nullptr, fn_expand = nullptr, fn_prune = nullptr;
     CUfunction fn_finalize = nullptr, fn_clear = nullptr;
     CUevent    ev_s = nullptr, ev_e = nullptr;
 
-    // Static VRAM tables
-    CUdeviceptr d_q2a_off = 0, d_q2a_cnt = 0, d_q2a_invpq = 0, d_q2a_edges = 0;
+    // Static VRAM tables (Zero text blobs!)
+    CUdeviceptr d_q2a_off = 0, d_q2a_cnt = 0, d_q2a_invpq = 0, d_q2a_ph_edges = 0;
     CUdeviceptr d_q2s_off = 0, d_q2s_cnt = 0, d_q2s_invps = 0, d_q2s_edges = 0;
     CUdeviceptr d_bi_off  = 0, d_bi_cnt  = 0, d_bi_invtot = 0, d_bi_edges  = 0;
+    CUdeviceptr d_a2a_off = 0, d_a2a_cnt = 0, d_a2a_invtot = 0, d_a2a_edges = 0;
     CUdeviceptr d_bos_edges = 0;
     CUdeviceptr d_tri_ht = 0, d_tri_spans = 0, d_tri_edges = 0;
     CUdeviceptr d_log_aw_hits = 0, d_primary_pos = 0;
 
-    // Per-query working VRAM buffers
+    // Per-query working VRAM buffers (3-Phase + History Resonance!)
     CUdeviceptr d_q_wids = 0, d_log_vp = 0;
-    CUdeviceptr d_acc_energy = 0, d_acc_mask = 0, d_start_energy = 0;
-    CUdeviceptr d_kfield = 0, d_concept_mask = 0;
+    CUdeviceptr d_acc_energy = 0, d_acc_early = 0, d_acc_mid = 0, d_acc_late = 0;
+    CUdeviceptr d_acc_mask = 0, d_start_energy = 0;
+    CUdeviceptr d_kfield = 0, d_kf_early = 0, d_kf_mid = 0, d_kf_late = 0, d_concept_mask = 0;
     CUdeviceptr d_touched = 0, d_touched_cnt = 0, d_touched_starts = 0, d_tstart_cnt = 0;
     CUdeviceptr d_top_concepts = 0, d_top_cnt = 0;
     CUdeviceptr d_start_scores = 0, d_start_wids = 0;
@@ -138,15 +136,14 @@ public:
             std::cerr << "[GPU-GEN PTX JIT ERROR]\n" << err << "\n";
             return false;
         }
-        CU_CHECK(cuModuleGetFunction(&fn_pour,       mod, "gpu_bayes_concept_pour"));
-        CU_CHECK(cuModuleGetFunction(&fn_rec_pour,   mod, "gpu_recurrent_pour"));
+        CU_CHECK(cuModuleGetFunction(&fn_pour,       mod, "gpu_bayes_phase_pour"));
         CU_CHECK(cuModuleGetFunction(&fn_collect,    mod, "gpu_collect_active"));
-        CU_CHECK(cuModuleGetFunction(&fn_top96,      mod, "gpu_select_top96_kfield"));
+        CU_CHECK(cuModuleGetFunction(&fn_top96,      mod, "gpu_select_top96_phase_kfield"));
         CU_CHECK(cuModuleGetFunction(&fn_init_beams, mod, "gpu_init_beams"));
-        CU_CHECK(cuModuleGetFunction(&fn_expand,     mod, "gpu_beam_expand_step"));
+        CU_CHECK(cuModuleGetFunction(&fn_expand,     mod, "gpu_beam_expand_3way"));
         CU_CHECK(cuModuleGetFunction(&fn_prune,      mod, "gpu_beam_prune_step"));
         CU_CHECK(cuModuleGetFunction(&fn_finalize,   mod, "gpu_finalize_streams"));
-        CU_CHECK(cuModuleGetFunction(&fn_clear,      mod, "gpu_clear_touched"));
+        CU_CHECK(cuModuleGetFunction(&fn_clear,      mod, "gpu_clear_touched_3way"));
         CU_CHECK(cuEventCreate(&ev_s, 0));
         CU_CHECK(cuEventCreate(&ev_e, 0));
         return true;
@@ -154,15 +151,17 @@ public:
 
     void free_vram() {
         auto freep = [](CUdeviceptr& p) { if (p) { cuMemFree_v2(p); p = 0; } };
-        freep(d_q2a_off); freep(d_q2a_cnt); freep(d_q2a_invpq); freep(d_q2a_edges);
+        freep(d_q2a_off); freep(d_q2a_cnt); freep(d_q2a_invpq); freep(d_q2a_ph_edges);
         freep(d_q2s_off); freep(d_q2s_cnt); freep(d_q2s_invps); freep(d_q2s_edges);
         freep(d_bi_off);  freep(d_bi_cnt);  freep(d_bi_invtot); freep(d_bi_edges);
+        freep(d_a2a_off); freep(d_a2a_cnt); freep(d_a2a_invtot); freep(d_a2a_edges);
         freep(d_bos_edges);
         freep(d_tri_ht); freep(d_tri_spans); freep(d_tri_edges);
         freep(d_log_aw_hits); freep(d_primary_pos);
         freep(d_q_wids); freep(d_log_vp);
-        freep(d_acc_energy); freep(d_acc_mask); freep(d_start_energy);
-        freep(d_kfield); freep(d_concept_mask);
+        freep(d_acc_energy); freep(d_acc_early); freep(d_acc_mid); freep(d_acc_late);
+        freep(d_acc_mask); freep(d_start_energy);
+        freep(d_kfield); freep(d_kf_early); freep(d_kf_mid); freep(d_kf_late); freep(d_concept_mask);
         freep(d_touched); freep(d_touched_cnt); freep(d_touched_starts); freep(d_tstart_cnt);
         freep(d_top_concepts); freep(d_top_cnt);
         freep(d_start_scores); freep(d_start_wids);
@@ -196,20 +195,21 @@ public:
             vram_bytes += ab;
         };
 
-        // 1. Flat CSR index arrays for q2a, q2s, bi
         std::vector<uint32_t> off(num_words, 0u), cnt(num_words, 0u);
         std::vector<float> flt(num_words, 0.0f);
 
+        // 1. 3-Phase Sphere-4 Q->A CSR (16B GenPhaseTargetEdge)
         for (uint32_t w = 0; w < num_words; ++w) {
             off[w] = gs.q2a_idx[w].edge_off;
             cnt[w] = gs.q2a_idx[w].edge_cnt;
             flt[w] = gs.q2a_idx[w].total_count > 0 ? static_cast<float>(std::log(N_qa / static_cast<double>(gs.q2a_idx[w].total_count))) : 0.0f;
         }
-        alloc_copy(d_q2a_off,   off.data(), off.size() * 4);
-        alloc_copy(d_q2a_cnt,   cnt.data(), cnt.size() * 4);
-        alloc_copy(d_q2a_invpq, flt.data(), flt.size() * 4);
-        alloc_copy(d_q2a_edges, gs.q2a_edges.data(), gs.q2a_edges.size() * sizeof(GenTargetEdge));
+        alloc_copy(d_q2a_off,      off.data(), off.size() * 4);
+        alloc_copy(d_q2a_cnt,      cnt.data(), cnt.size() * 4);
+        alloc_copy(d_q2a_invpq,    flt.data(), flt.size() * 4);
+        alloc_copy(d_q2a_ph_edges, gs.q2a_ph_edges.data(), gs.q2a_ph_edges.size() * sizeof(GenPhaseTargetEdge));
 
+        // 2. Q->Start CSR
         for (uint32_t w = 0; w < num_words; ++w) {
             off[w] = gs.q2s_idx[w].edge_off;
             cnt[w] = gs.q2s_idx[w].edge_cnt;
@@ -220,6 +220,7 @@ public:
         alloc_copy(d_q2s_invps, flt.data(), flt.size() * 4);
         alloc_copy(d_q2s_edges, gs.q2s_edges.data(), gs.q2s_edges.size() * sizeof(GenTargetEdge));
 
+        // 3. Sphere-3 Bigram CSR
         for (uint32_t w = 0; w < num_words; ++w) {
             off[w] = gs.bi_idx[w].edge_off;
             cnt[w] = gs.bi_idx[w].edge_cnt;
@@ -230,16 +231,32 @@ public:
         alloc_copy(d_bi_invtot, flt.data(), flt.size() * 4);
         alloc_copy(d_bi_edges,  gs.bi_edges.data(), gs.bi_edges.size() * sizeof(GenTargetEdge));
 
+        // 4. Directional Forward History Resonance CSR (sorted by target_wid for O(log 256) GPU bsearch!)
+        std::fill(off.begin(), off.end(), 0u);
+        std::fill(cnt.begin(), cnt.end(), 0u);
+        std::fill(flt.begin(), flt.end(), 0.0f);
+        for (uint32_t w = 0; w < std::min<size_t>(num_words, gs.a2a_idx.size()); ++w) {
+            off[w] = gs.a2a_idx[w].edge_off;
+            cnt[w] = gs.a2a_idx[w].edge_cnt;
+            // Exact Bayes log(N_qa / total_fwd_count) for forward PMI!
+            flt[w] = gs.a2a_idx[w].total_count > 0 ? static_cast<float>(std::log(N_qa / static_cast<double>(gs.a2a_idx[w].total_count))) : 0.0f;
+        }
+        alloc_copy(d_a2a_off,    off.data(), off.size() * 4);
+        alloc_copy(d_a2a_cnt,    cnt.data(), cnt.size() * 4);
+        alloc_copy(d_a2a_invtot, flt.data(), flt.size() * 4);
+        if (!gs.a2a_edges.empty()) {
+            alloc_copy(d_a2a_edges, gs.a2a_edges.data(), gs.a2a_edges.size() * sizeof(GenTargetEdge));
+        } else {
+            alloc_zero(d_a2a_edges, 16);
+        }
+
         // <BOS> edges
         bos_cnt    = gs.bos_bi_span.edge_cnt;
         bos_invtot = gs.bos_bi_span.total_count > 0 ? static_cast<float>(1.0 / static_cast<double>(gs.bos_bi_span.total_count)) : 0.0f;
-        if (bos_cnt > 0) {
-            alloc_copy(d_bos_edges, gs.bi_edges.data() + gs.bos_bi_span.edge_off, bos_cnt * sizeof(GenTargetEdge));
-        } else {
-            alloc_zero(d_bos_edges, 16);
-        }
+        if (bos_cnt > 0) alloc_copy(d_bos_edges, gs.bi_edges.data() + gs.bos_bi_span.edge_off, bos_cnt * sizeof(GenTargetEdge));
+        else alloc_zero(d_bos_edges, 16);
 
-        // 2. Dynamically-sized GPU open-addressing trigram hash table (<= 50% load factor, O(1) probe on GPU!)
+        // 5. Dynamically-sized GPU open-addressing trigram hash table
         tri_hash_size = 1u << 20;
         while (tri_hash_size < gs.tri_spans.size() * 2u) tri_hash_size <<= 1;
         tri_hash_mask = tri_hash_size - 1u;
@@ -251,10 +268,7 @@ public:
             tspans[i] = {ts.edge_off, ts.edge_cnt, 1.0f / static_cast<float>(std::max<uint32_t>(1u, ts.total_count)), 0u};
             uint32_t slot = tri_hash(ts.w1, ts.w2, tri_hash_mask);
             uint32_t pr = 0;
-            while (htab[slot].w1 != kTriEmptySent) {
-                slot = (slot + 1u) & tri_hash_mask;
-                pr++;
-            }
+            while (htab[slot].w1 != kTriEmptySent) { slot = (slot + 1u) & tri_hash_mask; pr++; }
             if (pr > max_probe) max_probe = pr;
             htab[slot] = {ts.w1, ts.w2, i, 0u};
         }
@@ -262,24 +276,28 @@ public:
         alloc_copy(d_tri_spans, tspans.data(), tspans.size() * sizeof(GpuTriSpanRec));
         alloc_copy(d_tri_edges, gs.tri_edges.data(), gs.tri_edges.size() * sizeof(GenTargetEdge));
 
-        // 3. log_aw_hits (-1.0f sentinel where aw_hits == 0) + primary_pos
+        // 6. log_aw_hits + primary_pos
         std::vector<float> law(num_words, -1.0f);
-        for (uint32_t w = 0; w < num_words; ++w) {
-            if (gs.aw_hits[w] > 0) law[w] = gs.log_aw_hits[w];
-        }
+        for (uint32_t w = 0; w < num_words; ++w) if (gs.aw_hits[w] > 0) law[w] = gs.log_aw_hits[w];
         alloc_copy(d_log_aw_hits, law.data(), law.size() * 4);
 
         std::vector<uint8_t> ppos(num_words, 11u);
         for (uint32_t w = 0; w < std::min(num_words, lex.num_words); ++w) ppos[w] = lex.primary_pos[w];
         alloc_copy(d_primary_pos, ppos.data(), ppos.size());
 
-        // 4. Per-query GPU scratch buffers
+        // 7. Per-query GPU scratch buffers (3-Phase + Beams)
         alloc_zero(d_q_wids, 32 * 4);
         alloc_zero(d_log_vp, 12 * 4);
         alloc_zero(d_acc_energy,   static_cast<size_t>(num_words) * 4);
+        alloc_zero(d_acc_early,    static_cast<size_t>(num_words) * 4);
+        alloc_zero(d_acc_mid,      static_cast<size_t>(num_words) * 4);
+        alloc_zero(d_acc_late,     static_cast<size_t>(num_words) * 4);
         alloc_zero(d_acc_mask,     static_cast<size_t>(num_words) * 4);
         alloc_zero(d_start_energy, static_cast<size_t>(num_words) * 4);
         alloc_zero(d_kfield,       static_cast<size_t>(num_words) * 4);
+        alloc_zero(d_kf_early,     static_cast<size_t>(num_words) * 4);
+        alloc_zero(d_kf_mid,       static_cast<size_t>(num_words) * 4);
+        alloc_zero(d_kf_late,      static_cast<size_t>(num_words) * 4);
         alloc_zero(d_concept_mask, static_cast<size_t>(num_words) * 4);
 
         alloc_zero(d_touched,        static_cast<size_t>(kMaxTouched) * sizeof(GpuConceptRec));
@@ -301,20 +319,19 @@ public:
         alloc_zero(d_top_stream_cnt, 4);
 
         ready = true;
-        std::cout << "[GPU-GEN] Uploaded 100% GPU Generative Sponge to VRAM ("
+        std::cout << "[GPU-GEN v2] Uploaded 3-Way Feedback Loop Sponge to VRAM ("
                   << (static_cast<double>(vram_bytes) / (1024.0 * 1024.0))
-                  << " MB, tri_hash max_probe=" << max_probe << ")\n";
+                  << " MB, a2a_fwd=" << gs.a2a_edges.size() << ", tri_max_probe=" << max_probe << ")\n";
         return true;
     }
 
-    // 100% ON-GPU MULTI-SENTENCE GENERATIVE SYNTHESIS (up to 96 tokens + recurrent Sphere-4 memory!)
+    // 100% ON-GPU 3-WAY CONTINUOUS GEOMETRIC FEEDBACK LOOP SYNTHESIS!
     template <typename LexT>
     GenWaveResult generate_gpu(const GenerativeSponge& gs, const LexT& lex,
                                const std::string& q_text, int max_gen_words = 88) {
         GenWaveResult res;
         if (!ready || !gs.loaded()) return res;
 
-        // Host micro-step 1 (<0.1ms): Sphere 0 chars -> <=24 integer word IDs + Sphere 2 POS valve
         res.enc_tokens = gs.token_sponge.encode_input_from_chars(q_text, lex);
         if (res.enc_tokens.empty()) return res;
         for (const auto& et : res.enc_tokens) {
@@ -354,7 +371,6 @@ public:
         uint32_t K = static_cast<uint32_t>(res.q_active_wids.size());
         if (K == 0) return res;
 
-        // Upload tiny query payload (<= 144 bytes total!) & execute ENTIRE pipeline on GPU!
         CU_CHECK(cuEventRecord(ev_s, nullptr));
 
         CU_CHECK(cuMemcpyHtoD_v2(d_q_wids, res.q_active_wids.data(), K * sizeof(uint32_t)));
@@ -363,11 +379,12 @@ public:
         CU_CHECK(cuMemsetD32_v2(d_tstart_cnt,  0u, 1));
         CU_CHECK(cuMemsetD32_v2(d_fin_cnt,     0u, 1));
 
-        // 1. Sphere 4 Parallel Bayes Concept Pour on GPU!
+        // 1. 3-Phase Sphere-4 Bayes Concept Pour on GPU!
         uint32_t nw = num_words;
-        void* a_pour[] = {&d_q_wids, &K, &nw, &d_q2a_off, &d_q2a_cnt, &d_q2a_invpq, &d_q2a_edges,
+        void* a_pour[] = {&d_q_wids, &K, &nw, &d_q2a_off, &d_q2a_cnt, &d_q2a_invpq, &d_q2a_ph_edges,
                           &d_q2s_off, &d_q2s_cnt, &d_q2s_invps, &d_q2s_edges,
-                          &d_log_aw_hits, &d_acc_energy, &d_acc_mask, &d_start_energy};
+                          &d_log_aw_hits, &d_acc_energy, &d_acc_early, &d_acc_mid, &d_acc_late,
+                          &d_acc_mask, &d_start_energy};
         CU_CHECK(cuLaunchKernel(fn_pour, K, 1, 1, 256, 1, 1, 0, nullptr, a_pour, nullptr));
 
         // 2. Collect Active Touched Words on GPU!
@@ -377,8 +394,10 @@ public:
                           &d_touched, &d_touched_cnt, &max_t, &d_touched_starts, &d_tstart_cnt};
         CU_CHECK(cuLaunchKernel(fn_collect, (nw + 255u) / 256u, 1, 1, 256, 1, 1, 0, nullptr, a_coll, nullptr));
 
-        // 3. Exact Top-96 Concept Selection & Live Knowledge Field in VRAM!
-        void* a_top96[] = {&d_touched, &d_touched_cnt, &max_t, &d_top_concepts, &d_top_cnt, &d_kfield, &d_concept_mask};
+        // 3. Exact Top-96 Multi-Drop Weighted 3-Phase Knowledge Fields in VRAM!
+        void* a_top96[] = {&d_touched, &d_touched_cnt, &max_t, &d_top_concepts, &d_top_cnt,
+                           &d_acc_energy, &d_acc_early, &d_acc_mid, &d_acc_late,
+                           &d_kfield, &d_kf_early, &d_kf_mid, &d_kf_late, &d_concept_mask};
         CU_CHECK(cuLaunchKernel(fn_top96, 1, 1, 1, 256, 1, 1, 0, nullptr, a_top96, nullptr));
 
         // 4. Parallel <BOS> + Concept Seed Beam Init on GPU!
@@ -389,22 +408,29 @@ public:
                           &d_beams_a, &d_nbeams_a, &d_start_scores, &d_start_wids};
         CU_CHECK(cuLaunchKernel(fn_init_beams, 1, 1, 1, 256, 1, 1, 0, nullptr, a_init, nullptr));
 
-        // 5. Multi-Sentence Parallel 28-Beam Walk (up to 120 tokens) + Recurrent Sphere-4 Working Memory!
+        // 5. 3-Way Continuous Feedback Loop Walk (Q-Anchor x Phase Trajectory + Forward History Resonance!)
         CUdeviceptr cur_b = d_beams_a, nxt_b = d_beams_b;
         CUdeviceptr cur_n = d_nbeams_a, nxt_n = d_nbeams_b;
         uint32_t hmask = tri_hash_mask, max_fin = kMaxFinished;
         uint32_t base_w = lex.base_word_count ? lex.base_word_count : nw;
         int steps = std::min(120, max_gen_words);
         for (int step = 1; step < steps; ++step) {
-            // Every 16 tokens, trigger Recurrent Sphere-4 Working Memory from the active frontier!
-            if (step % 16 == 0) {
-                void* a_rec[] = {&cur_b, &cur_n, &base_w, &nw, &d_q2a_off, &d_q2a_cnt, &d_q2a_invpq, &d_q2a_edges,
-                                 &d_log_aw_hits, &d_acc_mask, &d_kfield, &d_touched, &d_touched_cnt};
-                CU_CHECK(cuLaunchKernel(fn_rec_pour, 6, 1, 1, 256, 1, 1, 0, nullptr, a_rec, nullptr));
-            }
-            void* a_exp[] = {&cur_b, &cur_n, &nw, &d_bi_off, &d_bi_cnt, &d_bi_invtot, &d_bi_edges,
+            // Smooth 3-Phase trajectory weights (Early -> Mid -> Late) summing to 3.0!
+            float u = static_cast<float>(step) / static_cast<float>(std::max(1, steps - 1));
+            float w_e = std::max(0.25f, 2.2f * std::max(0.0f, 1.0f - 2.0f * u));
+            float w_m = std::max(0.35f, 2.2f * (1.0f - std::abs(2.0f * u - 1.0f)));
+            float w_l = std::max(0.25f, 2.2f * std::max(0.0f, 2.0f * u - 1.0f));
+            float wsum = w_e + w_m + w_l;
+            w_e = 3.0f * w_e / wsum;
+            w_m = 3.0f * w_m / wsum;
+            w_l = 3.0f * w_l / wsum;
+
+            void* a_exp[] = {&cur_b, &cur_n, &nw, &base_w, &w_e, &w_m, &w_l,
+                             &d_bi_off, &d_bi_cnt, &d_bi_invtot, &d_bi_edges,
                              &d_tri_ht, &hmask, &d_tri_spans, &d_tri_edges,
-                             &d_kfield, &d_concept_mask, &d_step_cands, &d_finished, &d_fin_cnt, &max_fin};
+                             &d_a2a_off, &d_a2a_cnt, &d_a2a_invtot, &d_a2a_edges, &d_log_aw_hits,
+                             &d_kf_early, &d_kf_mid, &d_kf_late, &d_concept_mask,
+                             &d_step_cands, &d_finished, &d_fin_cnt, &max_fin};
             CU_CHECK(cuLaunchKernel(fn_expand, 28, 1, 1, 128, 1, 1, 0, nullptr, a_exp, nullptr));
 
             void* a_prn[] = {&cur_b, &cur_n, &d_step_cands, &nxt_b, &nxt_n};
@@ -414,20 +440,20 @@ public:
             std::swap(cur_n, nxt_n);
         }
 
-        // 6. Finalize Top-32 Streams on GPU (ranked by exact per-token mean flow!)
+        // 6. Finalize Top-32 Streams on GPU!
         void* a_fin[] = {&cur_b, &cur_n, &d_finished, &d_fin_cnt, &max_fin, &d_top_streams, &d_top_stream_cnt};
         CU_CHECK(cuLaunchKernel(fn_finalize, 1, 1, 1, 256, 1, 1, 0, nullptr, a_fin, nullptr));
 
         // 7. Reset ONLY touched VRAM words on GPU!
         void* a_clr[] = {&d_touched, &d_touched_cnt, &d_touched_starts, &d_tstart_cnt, &max_t,
-                         &d_acc_energy, &d_acc_mask, &d_kfield, &d_concept_mask, &d_start_energy};
+                         &d_acc_energy, &d_acc_early, &d_acc_mid, &d_acc_late, &d_acc_mask,
+                         &d_kfield, &d_kf_early, &d_kf_mid, &d_kf_late, &d_concept_mask, &d_start_energy};
         CU_CHECK(cuLaunchKernel(fn_clear, (kMaxTouched + 255u) / 256u, 1, 1, 256, 1, 1, 0, nullptr, a_clr, nullptr));
 
         CU_CHECK(cuEventRecord(ev_e, nullptr));
         CU_CHECK(cuEventSynchronize(ev_e));
         CU_CHECK(cuEventElapsedTime(&last_gpu_ms, ev_s, ev_e));
 
-        // Download ONLY tiny winning outputs (~17 KB total!)
         uint32_t h_top_c_cnt = 0, h_top_s_cnt = 0;
         GpuConceptRec h_concepts[kTopConcepts];
         GpuBeamRec    h_streams[32];
@@ -443,7 +469,6 @@ public:
             res.top_concepts.push_back({h_concepts[i].wid, h_concepts[i].energy, h_concepts[i].drops, h_concepts[i].mask});
         }
 
-        // Map winning integer word_ids + punctuation tokens to natural text via kaikki_lexicon.bin
         std::unordered_set<std::string> seen_txt;
         for (uint32_t i = 0; i < h_top_s_cnt; ++i) {
             const auto& bm = h_streams[i];

@@ -1,15 +1,14 @@
 // =============================================================================
-// CUDA PTX Kernels for 100% GPU-Native Multi-Sentence 5-Sphere Engine
+// CUDA PTX Kernels for Phase 3: 3-Way Continuous Geometric Feedback Loop
 // Target: sm_52+ (JIT-compiled by NVIDIA CUDA Driver via libcuda.so, no nvcc)
 //
-// Upgrades in Phase 2.5 (Multi-Sentence Streaming + Recurrent Working Memory):
-//   - 512-byte GpuBeamRec holding up to 123 tokens (words + punctuation + \n)
-//   - Top-96 Sphere-4 Concepts in live VRAM Knowledge Field (d_kfield)
-//   - Exact Per-Token Mean Flow ranking (raw_score / len) -- eliminates short
-//     raw-sum bias with zero hardcoded rules or bandages
-//   - Pure graph edge-cycle guard (never traverse exact same (p2,p1,nw) twice)
-//   - Recurrent Sphere-4 Working Memory kernel (gpu_recurrent_pour) re-energizes
-//     upcoming concepts from the top stream's frontier + original Question Q!
+// Evaluates EVERY candidate token step nw against ALL 3 geometric forces on GPU:
+//   1. Question Anchor (Q): Multi-drop Bayes intersection (drops / max_drops)
+//      penalizes 1-word traps (e.g. paper->scissors) vs true multi-drop concepts.
+//   2. Directional Forward History Resonance (H_t -> nw): Binary-searches nw in
+//      sorted a2a_fwd CSR for the beam's last 10 generated content words!
+//   3. 3-Phase Trajectory (Early / Mid / Late): Dynamically blends d_kf_early,
+//      d_kf_mid, d_kf_late as step t advances from start -> middle -> end!
 // =============================================================================
 
 .version 7.0
@@ -17,31 +16,36 @@
 .address_size 64
 
 // -----------------------------------------------------------------------------
-// Kernel 1: gpu_bayes_concept_pour
+// Kernel 1: gpu_bayes_phase_pour
 //   Grid: (K_qwords, 1, 1), Block: 256
+//   Pours 16-byte GenPhaseTargetEdge {aw, c_early, c_mid, c_late} into
+//   d_acc_energy, d_acc_early, d_acc_mid, d_acc_late, and d_acc_mask!
 // -----------------------------------------------------------------------------
-.visible .entry gpu_bayes_concept_pour(
+.visible .entry gpu_bayes_phase_pour(
     .param .u64 p_q_wids,
     .param .u32 p_K,
     .param .u32 p_num_words,
     .param .u64 p_q2a_off,
     .param .u64 p_q2a_cnt,
     .param .u64 p_q2a_invpq,
-    .param .u64 p_q2a_edges,
+    .param .u64 p_q2a_ph_edges,   // uint4[E_q2a]: {aw, c_early, c_mid, c_late}
     .param .u64 p_q2s_off,
     .param .u64 p_q2s_cnt,
     .param .u64 p_q2s_invps,
     .param .u64 p_q2s_edges,
     .param .u64 p_log_aw_hits,
     .param .u64 p_acc_energy,
+    .param .u64 p_acc_early,
+    .param .u64 p_acc_mid,
+    .param .u64 p_acc_late,
     .param .u64 p_acc_mask,
     .param .u64 p_start_energy
 )
 {
     .reg .pred %p<8>;
-    .reg .u32  %r<20>;
-    .reg .u64  %rd<22>;
-    .reg .f32  %f<12>;
+    .reg .u32  %r<22>;
+    .reg .u64  %rd<26>;
+    .reg .f32  %f<16>;
 
     ld.param.u64 %rd0,  [p_q_wids];
     ld.param.u32 %r0,   [p_K];
@@ -49,15 +53,18 @@
     ld.param.u64 %rd1,  [p_q2a_off];
     ld.param.u64 %rd2,  [p_q2a_cnt];
     ld.param.u64 %rd3,  [p_q2a_invpq];
-    ld.param.u64 %rd4,  [p_q2a_edges];
+    ld.param.u64 %rd4,  [p_q2a_ph_edges];
     ld.param.u64 %rd5,  [p_q2s_off];
     ld.param.u64 %rd6,  [p_q2s_cnt];
     ld.param.u64 %rd7,  [p_q2s_invps];
     ld.param.u64 %rd8,  [p_q2s_edges];
     ld.param.u64 %rd9,  [p_log_aw_hits];
     ld.param.u64 %rd10, [p_acc_energy];
-    ld.param.u64 %rd11, [p_acc_mask];
-    ld.param.u64 %rd12, [p_start_energy];
+    ld.param.u64 %rd11, [p_acc_early];
+    ld.param.u64 %rd12, [p_acc_mid];
+    ld.param.u64 %rd13, [p_acc_late];
+    ld.param.u64 %rd14, [p_acc_mask];
+    ld.param.u64 %rd15, [p_start_energy];
 
     mov.u32 %r2, %ctaid.x;
     setp.ge.u32 %p0, %r2, %r0;
@@ -66,10 +73,8 @@
     mov.u32 %r3, %tid.x;
     mov.u32 %r4, %ntid.x;
 
-    cvt.u64.u32 %rd13, %r2;
-    shl.b64     %rd13, %rd13, 2;
-    add.u64     %rd14, %rd0, %rd13;
-    ld.global.u32 %r5, [%rd14];
+    cvt.u64.u32 %rd16, %r2; shl.b64 %rd16, %rd16, 2; add.u64 %rd16, %rd0, %rd16;
+    ld.global.u32 %r5, [%rd16];
     setp.ge.u32 %p1, %r5, %r1;
     @%p1 bra POUR_DONE;
 
@@ -77,12 +82,11 @@
     mov.u32 %r7, 1;
     shl.b32 %r7, %r7, %r6;
 
-    // 1. Pour q2a_edges[qw]
-    cvt.u64.u32 %rd15, %r5;
-    shl.b64     %rd15, %rd15, 2;
-    add.u64 %rd16, %rd1, %rd15; ld.global.u32 %r8, [%rd16];
-    add.u64 %rd16, %rd2, %rd15; ld.global.u32 %r9, [%rd16];
-    add.u64 %rd16, %rd3, %rd15; ld.global.f32 %f0, [%rd16];
+    // 1. Pour 3-phase q2a_ph_edges[qw] (16 bytes each -> shl 4!)
+    cvt.u64.u32 %rd17, %r5; shl.b64 %rd17, %rd17, 2;
+    add.u64 %rd18, %rd1, %rd17; ld.global.u32 %r8, [%rd18];
+    add.u64 %rd18, %rd2, %rd17; ld.global.u32 %r9, [%rd18];
+    add.u64 %rd18, %rd3, %rd17; ld.global.f32 %f0, [%rd18];
 
     mov.u32 %r10, %r3;
 Q2A_LOOP:
@@ -90,43 +94,53 @@ Q2A_LOOP:
     @%p2 bra DO_Q2S;
 
     add.u32 %r11, %r8, %r10;
-    cvt.u64.u32 %rd17, %r11;
-    shl.b64     %rd17, %rd17, 3;
-    add.u64     %rd17, %rd4, %rd17;
-    ld.global.v2.u32 {%r12, %r13}, [%rd17];
+    cvt.u64.u32 %rd19, %r11; shl.b64 %rd19, %rd19, 4; add.u64 %rd19, %rd4, %rd19;
+    ld.global.v4.u32 {%r12, %r13, %r14, %r15}, [%rd19]; // aw, c_e, c_m, c_l
 
     setp.ge.u32 %p3, %r12, %r1;
     @%p3 bra Q2A_NEXT;
 
-    cvt.u64.u32 %rd18, %r12;
-    shl.b64     %rd18, %rd18, 2;
-    add.u64     %rd19, %rd9, %rd18;
-    ld.global.f32 %f1, [%rd19];
+    add.u32 %r16, %r13, %r14;
+    add.u32 %r16, %r16, %r15;           // c_tot
+    setp.eq.u32 %p3, %r16, 0;
+    @%p3 bra Q2A_NEXT;
+
+    cvt.u64.u32 %rd20, %r12; shl.b64 %rd20, %rd20, 2;
+    add.u64 %rd21, %rd9, %rd20;
+    ld.global.f32 %f1, [%rd21];
     setp.lt.f32 %p4, %f1, -0.5;
     @%p4 bra Q2A_NEXT;
 
-    cvt.rn.f32.u32 %f2, %r13;
+    cvt.rn.f32.u32 %f2, %r16;           // float(c_tot)
     lg2.approx.f32 %f3, %f2;
     mul.f32        %f3, %f3, 0.69314718;
     add.f32        %f4, %f3, %f0;
-    sub.f32        %f4, %f4, %f1;
+    sub.f32        %f4, %f4, %f1;       // llr
     setp.le.f32 %p5, %f4, 0.0;
     @%p5 bra Q2A_NEXT;
 
-    add.u64 %rd20, %rd10, %rd18;
-    add.u64 %rd21, %rd11, %rd18;
-    atom.global.add.f32 %f5, [%rd20], %f4;
-    atom.global.or.b32  %r14, [%rd21], %r7;
+    // Exact Bayes conservation across Early/Mid/Late phases!
+    rcp.approx.f32 %f5, %f2;
+    mul.f32 %f5, %f4, %f5;              // llr / c_tot
+    cvt.rn.f32.u32 %f6, %r13; mul.f32 %f6, %f6, %f5; // llr_early
+    cvt.rn.f32.u32 %f7, %r14; mul.f32 %f7, %f7, %f5; // llr_mid
+    cvt.rn.f32.u32 %f8, %r15; mul.f32 %f8, %f8, %f5; // llr_late
+
+    add.u64 %rd22, %rd10, %rd20; atom.global.add.f32 %f9, [%rd22], %f4;
+    add.u64 %rd22, %rd11, %rd20; atom.global.add.f32 %f9, [%rd22], %f6;
+    add.u64 %rd22, %rd12, %rd20; atom.global.add.f32 %f9, [%rd22], %f7;
+    add.u64 %rd22, %rd13, %rd20; atom.global.add.f32 %f9, [%rd22], %f8;
+    add.u64 %rd23, %rd14, %rd20; atom.global.or.b32  %r17, [%rd23], %r7;
 
 Q2A_NEXT:
     add.u32 %r10, %r10, %r4;
     bra Q2A_LOOP;
 
-    // 2. Pour q2s_edges[qw]
+    // 2. Pour q2s_edges[qw] (8 bytes each)
 DO_Q2S:
-    add.u64 %rd16, %rd5, %rd15; ld.global.u32 %r8, [%rd16];
-    add.u64 %rd16, %rd6, %rd15; ld.global.u32 %r9, [%rd16];
-    add.u64 %rd16, %rd7, %rd15; ld.global.f32 %f0, [%rd16];
+    add.u64 %rd18, %rd5, %rd17; ld.global.u32 %r8, [%rd18];
+    add.u64 %rd18, %rd6, %rd17; ld.global.u32 %r9, [%rd18];
+    add.u64 %rd18, %rd7, %rd17; ld.global.f32 %f0, [%rd18];
 
     mov.u32 %r10, %r3;
 Q2S_LOOP:
@@ -134,18 +148,15 @@ Q2S_LOOP:
     @%p2 bra POUR_DONE;
 
     add.u32 %r11, %r8, %r10;
-    cvt.u64.u32 %rd17, %r11;
-    shl.b64     %rd17, %rd17, 3;
-    add.u64     %rd17, %rd8, %rd17;
-    ld.global.v2.u32 {%r12, %r13}, [%rd17];
+    cvt.u64.u32 %rd19, %r11; shl.b64 %rd19, %rd19, 3; add.u64 %rd19, %rd8, %rd19;
+    ld.global.v2.u32 {%r12, %r13}, [%rd19];
 
     setp.ge.u32 %p3, %r12, %r1;
     @%p3 bra Q2S_NEXT;
 
-    cvt.u64.u32 %rd18, %r12;
-    shl.b64     %rd18, %rd18, 2;
-    add.u64     %rd19, %rd9, %rd18;
-    ld.global.f32 %f1, [%rd19];
+    cvt.u64.u32 %rd20, %r12; shl.b64 %rd20, %rd20, 2;
+    add.u64 %rd21, %rd9, %rd20;
+    ld.global.f32 %f1, [%rd21];
     setp.lt.f32 %p4, %f1, -0.5;
     @%p4 bra Q2S_NEXT;
 
@@ -157,123 +168,14 @@ Q2S_LOOP:
     setp.le.f32 %p5, %f4, 0.0;
     @%p5 bra Q2S_NEXT;
 
-    add.u64 %rd20, %rd12, %rd18;
-    atom.global.add.f32 %f5, [%rd20], %f4;
+    add.u64 %rd22, %rd15, %rd20;
+    atom.global.add.f32 %f5, [%rd22], %f4;
 
 Q2S_NEXT:
     add.u32 %r10, %r10, %r4;
     bra Q2S_LOOP;
 
 POUR_DONE:
-    ret;
-}
-
-// -----------------------------------------------------------------------------
-// Kernel 1B: gpu_recurrent_pour
-//   Recurrent Sphere-4 Working Memory!
-//   Grid: (6, 1, 1) -- takes the 6 most recent non-punctuation words from the
-//   current leading beam (d_beams_cur[0]) and pours a gentle secondary Bayes
-//   wave (0.25x strength) into d_kfield ONLY for words already in the original
-//   question's Sphere-4 neighborhood (acc_mask != 0), keeping long answers
-//   locked onto the question while fueling upcoming clauses!
-// -----------------------------------------------------------------------------
-.visible .entry gpu_recurrent_pour(
-    .param .u64 p_beams_cur,      // GpuBeamRec[28] (512 bytes each!)
-    .param .u64 p_num_beams_cur,
-    .param .u32 p_base_words,     // non-punct word boundary
-    .param .u32 p_num_words,
-    .param .u64 p_q2a_off,
-    .param .u64 p_q2a_cnt,
-    .param .u64 p_q2a_invpq,
-    .param .u64 p_q2a_edges,
-    .param .u64 p_log_aw_hits,
-    .param .u64 p_acc_mask,       // original question Sphere-4 neighborhood mask
-    .param .u64 p_kfield,         // live Knowledge Field (boosted recurrently!)
-    .param .u64 p_touched,        // track any newly boosted words if needed
-    .param .u64 p_touched_cnt
-)
-{
-    .reg .pred %p<8>;
-    .reg .u32  %r<18>;
-    .reg .u64  %rd<20>;
-    .reg .f32  %f<10>;
-
-    ld.param.u64 %rd0,  [p_beams_cur];
-    ld.param.u64 %rd1,  [p_num_beams_cur];
-    ld.param.u32 %r0,   [p_base_words];
-    ld.param.u32 %r1,   [p_num_words];
-    ld.param.u64 %rd2,  [p_q2a_off];
-    ld.param.u64 %rd3,  [p_q2a_cnt];
-    ld.param.u64 %rd4,  [p_q2a_invpq];
-    ld.param.u64 %rd5,  [p_q2a_edges];
-    ld.param.u64 %rd6,  [p_log_aw_hits];
-    ld.param.u64 %rd7,  [p_acc_mask];
-    ld.param.u64 %rd8,  [p_kfield];
-
-    ld.global.u32 %r2, [%rd1];          // num_beams
-    setp.eq.u32 %p0, %r2, 0;
-    @%p0 bra REC_DONE;
-
-    ld.global.u32 %r3, [%rd0 + 8];      // lead beam len
-    mov.u32 %r4, %ctaid.x;              // slot 0..5 from end
-    setp.ge.u32 %p1, %r4, %r3;
-    @%p1 bra REC_DONE;
-
-    sub.u32 %r5, %r3, 1;
-    sub.u32 %r5, %r5, %r4;              // idx = len - 1 - ctaid.x
-    cvt.u64.u32 %rd9, %r5; shl.b64 %rd9, %rd9, 2; add.u64 %rd9, %rd0, %rd9;
-    ld.global.u32 %r6, [%rd9 + 20];     // frontier word wid
-    setp.ge.u32 %p2, %r6, %r0;          // skip punctuation tokens
-    @%p2 bra REC_DONE;
-
-    cvt.u64.u32 %rd10, %r6; shl.b64 %rd10, %rd10, 2;
-    add.u64 %rd11, %rd2, %rd10; ld.global.u32 %r7, [%rd11]; // off
-    add.u64 %rd11, %rd3, %rd10; ld.global.u32 %r8, [%rd11]; // cnt
-    add.u64 %rd11, %rd4, %rd10; ld.global.f32 %f0, [%rd11]; // invpq
-
-    mov.u32 %r9, %tid.x;
-    mov.u32 %r10, %ntid.x;
-REC_LOOP:
-    setp.ge.u32 %p3, %r9, %r8;
-    @%p3 bra REC_DONE;
-
-    add.u32 %r11, %r7, %r9;
-    cvt.u64.u32 %rd12, %r11; shl.b64 %rd12, %rd12, 3; add.u64 %rd12, %rd5, %rd12;
-    ld.global.v2.u32 {%r12, %r13}, [%rd12]; // aw, count
-    setp.ge.u32 %p4, %r12, %r1;
-    @%p4 bra REC_NEXT;
-
-    // Only fuel concepts inside the original question's Sphere-4 basin (prevents topic drift!)
-    cvt.u64.u32 %rd13, %r12; shl.b64 %rd13, %rd13, 2;
-    add.u64 %rd14, %rd7, %rd13;
-    ld.global.u32 %r14, [%rd14];        // acc_mask[aw]
-    setp.eq.u32 %p5, %r14, 0;
-    @%p5 bra REC_NEXT;
-
-    add.u64 %rd15, %rd6, %rd13;
-    ld.global.f32 %f1, [%rd15];         // log_aw_hits[aw]
-    setp.lt.f32 %p6, %f1, -0.5;
-    @%p6 bra REC_NEXT;
-
-    cvt.rn.f32.u32 %f2, %r13;
-    lg2.approx.f32 %f3, %f2;
-    mul.f32        %f3, %f3, 0.69314718;
-    add.f32        %f4, %f3, %f0;
-    sub.f32        %f4, %f4, %f1;
-    setp.le.f32 %p7, %f4, 0.5;
-    @%p7 bra REC_NEXT;
-
-    // Gentle recurrent wave (0.18x LLR, capped) keeps upcoming sub-concepts alive!
-    mul.f32 %f4, %f4, 0.18;
-    min.f32 %f4, %f4, 1.5;
-    add.u64 %rd16, %rd8, %rd13;
-    atom.global.add.f32 %f5, [%rd16], %f4;
-
-REC_NEXT:
-    add.u32 %r9, %r9, %r10;
-    bra REC_LOOP;
-
-REC_DONE:
     ret;
 }
 
@@ -318,8 +220,7 @@ REC_DONE:
     setp.ge.u32 %p0, %r5, %r0;
     @%p0 bra COLL_DONE;
 
-    cvt.u64.u32 %rd8, %r5;
-    shl.b64     %rd8, %rd8, 2;
+    cvt.u64.u32 %rd8, %r5; shl.b64 %rd8, %rd8, 2;
 
     add.u64 %rd9, %rd3, %rd8;
     ld.global.f32 %f1, [%rd9];
@@ -359,48 +260,67 @@ COLL_DONE:
 }
 
 // -----------------------------------------------------------------------------
-// Kernel 3: gpu_select_top96_kfield
-//   Exact parallel 96-round argmax over d_touched -> Top-96 Sphere-4 Concepts
-//   + live Knowledge Field d_kfield[wid] directly in GPU VRAM!
+// Kernel 3: gpu_select_top96_phase_kfield
+//   Exact parallel 96-round argmax -> Top-96 Sphere-4 Concepts, then builds
+//   3-Phase Knowledge Fields (d_kf_early, d_kf_mid, d_kf_late) + d_kfield
+//   weighted by exact Multi-Drop Q-Intersection Fraction (drops / max_drops)!
 // -----------------------------------------------------------------------------
-.visible .entry gpu_select_top96_kfield(
+.visible .entry gpu_select_top96_phase_kfield(
     .param .u64 p_touched,
     .param .u64 p_touched_cnt,
     .param .u32 p_max_touched,
     .param .u64 p_top_concepts,   // GpuConcept[96]
     .param .u64 p_top_cnt,
+    .param .u64 p_acc_energy,
+    .param .u64 p_acc_early,
+    .param .u64 p_acc_mid,
+    .param .u64 p_acc_late,
     .param .u64 p_kfield,
+    .param .u64 p_kf_early,
+    .param .u64 p_kf_mid,
+    .param .u64 p_kf_late,
     .param .u64 p_concept_mask
 )
 {
     .shared .align 4 .f32 sh_val[256];
     .shared .align 4 .u32 sh_idx[256];
+    .shared .align 4 .u32 sh_max_drops[1];
 
     .reg .pred %p<8>;
-    .reg .u32  %r<20>;
-    .reg .u64  %rd<20>;
-    .reg .f32  %f<10>;
+    .reg .u32  %r<22>;
+    .reg .u64  %rd<26>;
+    .reg .f32  %f<18>;
 
-    ld.param.u64 %rd0, [p_touched];
-    ld.param.u64 %rd1, [p_touched_cnt];
-    ld.param.u32 %r0,  [p_max_touched];
-    ld.param.u64 %rd2, [p_top_concepts];
-    ld.param.u64 %rd3, [p_top_cnt];
-    ld.param.u64 %rd4, [p_kfield];
-    ld.param.u64 %rd5, [p_concept_mask];
+    ld.param.u64 %rd0,  [p_touched];
+    ld.param.u64 %rd1,  [p_touched_cnt];
+    ld.param.u32 %r0,   [p_max_touched];
+    ld.param.u64 %rd2,  [p_top_concepts];
+    ld.param.u64 %rd3,  [p_top_cnt];
+    ld.param.u64 %rd4,  [p_acc_energy];
+    ld.param.u64 %rd5,  [p_acc_early];
+    ld.param.u64 %rd6,  [p_acc_mid];
+    ld.param.u64 %rd7,  [p_acc_late];
+    ld.param.u64 %rd8,  [p_kfield];
+    ld.param.u64 %rd9,  [p_kf_early];
+    ld.param.u64 %rd10, [p_kf_mid];
+    ld.param.u64 %rd11, [p_kf_late];
+    ld.param.u64 %rd12, [p_concept_mask];
 
     mov.u32 %r1, %tid.x;
     ld.global.u32 %r2, [%rd1];
     min.u32 %r2, %r2, %r0;
-    min.u32 %r3, %r2, 96;               // Top-96 concepts for multi-sentence fuel!
+    min.u32 %r3, %r2, 96;
 
+    mov.u64 %rd13, sh_max_drops;
     setp.eq.u32 %p0, %r1, 0;
     @%p0 st.global.u32 [%rd3], %r3;
+    mov.u32 %r19, 1;
+    @%p0 st.shared.u32 [%rd13], %r19;
     setp.eq.u32 %p1, %r3, 0;
     @%p1 bra TOP96_DONE;
 
-    mov.u64 %rd6, sh_val;
-    mov.u64 %rd7, sh_idx;
+    mov.u64 %rd14, sh_val;
+    mov.u64 %rd15, sh_idx;
 
     mov.u32 %r4, 0;
 ROUND_LOOP:
@@ -413,8 +333,8 @@ ROUND_LOOP:
 SCAN_LOOP:
     setp.ge.u32 %p3, %r6, %r2;
     @%p3 bra SCAN_END;
-    cvt.u64.u32 %rd8, %r6; shl.b64 %rd8, %rd8, 4; add.u64 %rd8, %rd0, %rd8;
-    ld.global.f32 %f1, [%rd8 + 4];
+    cvt.u64.u32 %rd16, %r6; shl.b64 %rd16, %rd16, 4; add.u64 %rd16, %rd0, %rd16;
+    ld.global.f32 %f1, [%rd16 + 4];
     setp.gt.f32 %p4, %f1, %f0;
     selp.f32 %f0, %f1, %f0, %p4;
     selp.u32 %r5, %r6, %r5, %p4;
@@ -422,9 +342,9 @@ SCAN_LOOP:
     bra SCAN_LOOP;
 
 SCAN_END:
-    cvt.u64.u32 %rd9, %r1; shl.b64 %rd9, %rd9, 2;
-    add.u64 %rd10, %rd6, %rd9; st.shared.f32 [%rd10], %f0;
-    add.u64 %rd11, %rd7, %rd9; st.shared.u32 [%rd11], %r5;
+    cvt.u64.u32 %rd17, %r1; shl.b64 %rd17, %rd17, 2;
+    add.u64 %rd18, %rd14, %rd17; st.shared.f32 [%rd18], %f0;
+    add.u64 %rd19, %rd15, %rd17; st.shared.u32 [%rd19], %r5;
     bar.sync 0;
 
     mov.u32 %r7, 128;
@@ -432,14 +352,14 @@ RED_LOOP:
     setp.eq.u32 %p5, %r7, 0; @%p5 bra RED_END;
     setp.lt.u32 %p6, %r1, %r7; @!%p6 bra RED_SYNC;
     add.u32 %r8, %r1, %r7;
-    cvt.u64.u32 %rd12, %r8; shl.b64 %rd12, %rd12, 2;
-    add.u64 %rd13, %rd6, %rd12; ld.shared.f32 %f2, [%rd13];
-    add.u64 %rd14, %rd7, %rd12; ld.shared.u32 %r9, [%rd14];
-    ld.shared.f32 %f3, [%rd10];
+    cvt.u64.u32 %rd20, %r8; shl.b64 %rd20, %rd20, 2;
+    add.u64 %rd21, %rd14, %rd20; ld.shared.f32 %f2, [%rd21];
+    add.u64 %rd22, %rd15, %rd20; ld.shared.u32 %r9, [%rd22];
+    ld.shared.f32 %f3, [%rd18];
     setp.gt.f32 %p7, %f2, %f3;
     @!%p7 bra RED_SYNC;
-    st.shared.f32 [%rd10], %f2;
-    st.shared.u32 [%rd11], %r9;
+    st.shared.f32 [%rd18], %f2;
+    st.shared.u32 [%rd19], %r9;
 RED_SYNC:
     bar.sync 0;
     shr.u32 %r7, %r7, 1;
@@ -448,24 +368,29 @@ RED_SYNC:
 RED_END:
     setp.eq.u32 %p0, %r1, 0;
     @!%p0 bra NEXT_ROUND;
-    ld.shared.u32 %r10, [%rd7];
+    ld.shared.u32 %r10, [%rd15];
     setp.eq.u32 %p6, %r10, 0xFFFFFFFF;
     @%p6 bra NEXT_ROUND;
 
-    cvt.u64.u32 %rd15, %r10; shl.b64 %rd15, %rd15, 4; add.u64 %rd15, %rd0, %rd15;
-    ld.global.u32 %r11, [%rd15];
-    ld.global.f32 %f4,  [%rd15 + 4];
-    ld.global.u32 %r12, [%rd15 + 8];
-    ld.global.u32 %r13, [%rd15 + 12];
+    cvt.u64.u32 %rd23, %r10; shl.b64 %rd23, %rd23, 4; add.u64 %rd23, %rd0, %rd23;
+    ld.global.u32 %r11, [%rd23];
+    ld.global.f32 %f4,  [%rd23 + 4];
+    ld.global.u32 %r12, [%rd23 + 8];
+    ld.global.u32 %r13, [%rd23 + 12];
 
-    cvt.u64.u32 %rd16, %r4; shl.b64 %rd16, %rd16, 4; add.u64 %rd16, %rd2, %rd16;
-    st.global.u32 [%rd16],      %r11;
-    st.global.f32 [%rd16 + 4],  %f4;
-    st.global.u32 [%rd16 + 8],  %r12;
-    st.global.u32 [%rd16 + 12], %r13;
+    // Track max_drops across top concepts!
+    ld.shared.u32 %r19, [%rd13];
+    max.u32 %r19, %r19, %r12;
+    st.shared.u32 [%rd13], %r19;
+
+    cvt.u64.u32 %rd24, %r4; shl.b64 %rd24, %rd24, 4; add.u64 %rd24, %rd2, %rd24;
+    st.global.u32 [%rd24],      %r11;
+    st.global.f32 [%rd24 + 4],  %f4;
+    st.global.u32 [%rd24 + 8],  %r12;
+    st.global.u32 [%rd24 + 12], %r13;
 
     mov.f32 %f5, -2.0e30;
-    st.global.f32 [%rd15 + 4], %f5;
+    st.global.f32 [%rd23 + 4], %f5;
 
 NEXT_ROUND:
     bar.sync 0;
@@ -476,21 +401,45 @@ BUILD_KFIELD:
     setp.ge.u32 %p0, %r1, %r3;
     @%p0 bra TOP96_DONE;
     sub.u32 %r14, %r3, 1;
-    cvt.u64.u32 %rd17, %r14; shl.b64 %rd17, %rd17, 4; add.u64 %rd17, %rd2, %rd17;
-    ld.global.f32 %f6, [%rd17 + 4];
+    cvt.u64.u32 %rd16, %r14; shl.b64 %rd16, %rd16, 4; add.u64 %rd16, %rd2, %rd16;
+    ld.global.f32 %f6, [%rd16 + 4];     // floor_e
 
-    cvt.u64.u32 %rd18, %r1; shl.b64 %rd18, %rd18, 4; add.u64 %rd18, %rd2, %rd18;
-    ld.global.u32 %r15, [%rd18];
-    ld.global.f32 %f7,  [%rd18 + 4];
-    ld.global.u32 %r16, [%rd18 + 12];
+    cvt.u64.u32 %rd17, %r1; shl.b64 %rd17, %rd17, 4; add.u64 %rd17, %rd2, %rd17;
+    ld.global.u32 %r15, [%rd17];        // wid
+    ld.global.f32 %f7,  [%rd17 + 4];    // post
+    ld.global.u32 %r16, [%rd17 + 8];    // drops
+    ld.global.u32 %r17, [%rd17 + 12];   // mask
 
-    sub.f32 %f8, %f7, %f6;
-    max.f32 %f8, %f8, 0.0;
-    add.f32 %f8, %f8, 0.5;
+    // Exact Multi-Drop Q-Intersection Fraction: (drops / max_drops)
+    // Suppresses 1-word tangent traps (e.g. paper->scissors) vs multi-drop hits!
+    ld.shared.u32 %r18, [%rd13];        // max_drops (>= 1)
+    cvt.rn.f32.u32 %f8, %r16;
+    cvt.rn.f32.u32 %f9, %r18;
+    div.approx.f32 %f10, %f8, %f9;      // drop_frac in (0, 1]
 
-    cvt.u64.u32 %rd19, %r15; shl.b64 %rd19, %rd19, 2;
-    add.u64 %rd17, %rd4, %rd19; st.global.f32 [%rd17], %f8;
-    add.u64 %rd18, %rd5, %rd19; st.global.u32 [%rd18], %r16;
+    sub.f32 %f11, %f7, %f6;
+    max.f32 %f11, %f11, 0.0;
+    add.f32 %f11, %f11, 0.5;
+    mul.f32 %f11, %f11, %f10;           // base_e = excess_post * drop_frac!
+
+    // Split base_e across Early / Mid / Late phases strictly by observed data!
+    cvt.u64.u32 %rd18, %r15; shl.b64 %rd18, %rd18, 2;
+    add.u64 %rd19, %rd4, %rd18; ld.global.f32 %f12, [%rd19]; // acc_tot
+    add.u64 %rd19, %rd5, %rd18; ld.global.f32 %f13, [%rd19]; // acc_e
+    add.u64 %rd19, %rd6, %rd18; ld.global.f32 %f14, [%rd19]; // acc_m
+    add.u64 %rd19, %rd7, %rd18; ld.global.f32 %f15, [%rd19]; // acc_l
+
+    max.f32 %f12, %f12, 1.0e-5;
+    div.approx.f32 %f16, %f11, %f12;    // base_e / acc_tot
+    mul.f32 %f13, %f13, %f16;           // kf_early
+    mul.f32 %f14, %f14, %f16;           // kf_mid
+    mul.f32 %f15, %f15, %f16;           // kf_late
+
+    add.u64 %rd20, %rd8,  %rd18; st.global.f32 [%rd20], %f11; // d_kfield
+    add.u64 %rd20, %rd9,  %rd18; st.global.f32 [%rd20], %f13; // d_kf_early
+    add.u64 %rd20, %rd10, %rd18; st.global.f32 [%rd20], %f14; // d_kf_mid
+    add.u64 %rd20, %rd11, %rd18; st.global.f32 [%rd20], %f15; // d_kf_late
+    add.u64 %rd20, %rd12, %rd18; st.global.u32 [%rd20], %r17; // d_concept_mask
 
 TOP96_DONE:
     ret;
@@ -511,7 +460,7 @@ TOP96_DONE:
     .param .u64 p_acc_mask,
     .param .u64 p_primary_pos,
     .param .u64 p_log_vp,
-    .param .u64 p_beams_out,      // GpuBeamRec[28] (512 bytes each!)
+    .param .u64 p_beams_out,
     .param .u64 p_num_beams_out,
     .param .u64 p_start_scores,
     .param .u64 p_start_wids
@@ -696,16 +645,15 @@ DUP_DONE:
     add.u64 %rd25, %rd5, %rd23; ld.global.u32 %r21, [%rd25];
 
     cvt.u64.u32 %rd20, %r10; shl.b64 %rd20, %rd20, 9; add.u64 %rd20, %rd8, %rd20;
-    // Store separated seq_logp_sum ([+0]) and knowledge_sum ([+4])!
-    sub.f32 %f11, %f11, %f8;            // pure start seq_logp (without kf)
+    sub.f32 %f11, %f11, %f8;            // pure start seq_logp
     st.global.f32 [%rd20],      %f11;   // seq_logp_sum
     st.global.f32 [%rd20 + 4],  %f8;    // knowledge_sum
     mov.u32 %r19, 1;
-    st.global.u32 [%rd20 + 8],  %r19;   // len = 1
-    st.global.u32 [%rd20 + 12], %r21;   // src_mask
+    st.global.u32 [%rd20 + 8],  %r19;
+    st.global.u32 [%rd20 + 12], %r21;
     mov.u32 %r19, 0;
-    st.global.u32 [%rd20 + 16], %r19;   // finished = 0
-    st.global.u32 [%rd20 + 20], %r18;   // words[0] = sw
+    st.global.u32 [%rd20 + 16], %r19;
+    st.global.u32 [%rd20 + 20], %r18;
 INC_BEAM:
     add.u32 %r10, %r10, 1;
 NEXT_ATTEMPT:
@@ -720,17 +668,25 @@ INIT_DONE:
 }
 
 // -----------------------------------------------------------------------------
-// Kernel 5: gpu_beam_expand_step
+// Kernel 5: gpu_beam_expand_3way
 //   Grid: (28, 1, 1), Block: 128
-//   Supports up to 123 tokens per beam (512-byte GpuBeamRec -> shl 9!).
-//   Uses exact pure graph edge-cycle guard (forbids re-traversing exact
-//   (p2, p1, nw) trigram twice in the same stream) and ranks finished <EOS>
-//   streams by exact per-token mean flow: (raw_score + seq_logp) / len!
+//   THE 3-WAY CONTINUOUS GEOMETRIC FEEDBACK LOOP ON GPU!
+//   Every candidate next token nw is evaluated simultaneously against:
+//     1. Sphere 3 Sequential Fluency (0.75 * P_tri + 0.25 * P_bi)
+//     2. Sphere 4 Question Anchor x Live Trajectory Phase:
+//        kf_q = w_e * d_kf_early[nw] + w_m * d_kf_mid[nw] + w_l * d_kf_late[nw]
+//     3. Sphere 4 Directional Forward History Resonance (H_t -> nw):
+//        Binary-searches nw inside sorted d_a2a_edges for this beam's last 10
+//        content words H_t (Geometric Self-Attention!) and adds mean forward PMI!
 // -----------------------------------------------------------------------------
-.visible .entry gpu_beam_expand_step(
+.visible .entry gpu_beam_expand_3way(
     .param .u64 p_beams_in,
     .param .u64 p_num_beams_in,
     .param .u32 p_num_words,
+    .param .u32 p_base_words,
+    .param .f32 p_w_early,
+    .param .f32 p_w_mid,
+    .param .f32 p_w_late,
     .param .u64 p_bi_off,
     .param .u64 p_bi_cnt,
     .param .u64 p_bi_invtot,
@@ -739,10 +695,17 @@ INIT_DONE:
     .param .u32 p_tri_hmask,
     .param .u64 p_tri_spans,
     .param .u64 p_tri_edges,
-    .param .u64 p_kfield,
-    .param .u64 p_concept_mask,
+    .param .u64 p_a2a_off,        // uint32[N] directional forward resonance CSR
+    .param .u64 p_a2a_cnt,        // uint32[N] (<= 256, sorted by target_wid!)
+    .param .u64 p_a2a_invtot,     // float[N] = log(N_qa / total_fwd_count)
+    .param .u64 p_a2a_edges,      // uint2[E_a2a] {target_wid, count}
+    .param .u64 p_log_aw_hits,    // float[N]
+    .param .u64 p_kf_early,       // float[N]
+    .param .u64 p_kf_mid,         // float[N]
+    .param .u64 p_kf_late,        // float[N]
+    .param .u64 p_concept_mask,   // uint32[N]
     .param .u64 p_step_cands,     // GpuStepCand[28 * 128] (32 bytes each)
-    .param .u64 p_finished,       // GpuBeamRec[1024] (512 bytes each!)
+    .param .u64 p_finished,       // GpuBeamRec[1024] (512 bytes each)
     .param .u64 p_fin_cnt,
     .param .u32 p_max_finished
 )
@@ -750,17 +713,22 @@ INIT_DONE:
     .shared .align 4 .u32 sh_wids[128];
     .shared .align 4 .f32 sh_probs[128];
     .shared .align 4 .u32 sh_bwords[124];
-    .shared .align 4 .u32 sh_meta[8];
+    .shared .align 4 .u32 sh_hist[12];    // Up to 10 recent unique content words H_t
+    .shared .align 4 .u32 sh_meta[10];    // [0..7]=csr/p1/p2, [8]=hist_cnt
     .shared .align 4 .f32 sh_fmeta[4];
 
-    .reg .pred %p<12>;
-    .reg .u32  %r<28>;
-    .reg .u64  %rd<26>;
-    .reg .f32  %f<12>;
+    .reg .pred %p<14>;
+    .reg .u32  %r<38>;
+    .reg .u64  %rd<34>;
+    .reg .f32  %f<22>;
 
     ld.param.u64 %rd0,  [p_beams_in];
     ld.param.u64 %rd1,  [p_num_beams_in];
     ld.param.u32 %r0,   [p_num_words];
+    ld.param.u32 %r30,  [p_base_words];
+    ld.param.f32 %f14,  [p_w_early];
+    ld.param.f32 %f15,  [p_w_mid];
+    ld.param.f32 %f16,  [p_w_late];
     ld.param.u64 %rd2,  [p_bi_off];
     ld.param.u64 %rd3,  [p_bi_cnt];
     ld.param.u64 %rd4,  [p_bi_invtot];
@@ -769,7 +737,14 @@ INIT_DONE:
     ld.param.u32 %r1,   [p_tri_hmask];
     ld.param.u64 %rd7,  [p_tri_spans];
     ld.param.u64 %rd8,  [p_tri_edges];
-    ld.param.u64 %rd9,  [p_kfield];
+    ld.param.u64 %rd26, [p_a2a_off];
+    ld.param.u64 %rd27, [p_a2a_cnt];
+    ld.param.u64 %rd28, [p_a2a_invtot];
+    ld.param.u64 %rd29, [p_a2a_edges];
+    ld.param.u64 %rd30, [p_log_aw_hits];
+    ld.param.u64 %rd9,  [p_kf_early];
+    ld.param.u64 %rd31, [p_kf_mid];
+    ld.param.u64 %rd32, [p_kf_late];
     ld.param.u64 %rd10, [p_concept_mask];
     ld.param.u64 %rd11, [p_step_cands];
     ld.param.u64 %rd12, [p_finished];
@@ -789,7 +764,6 @@ INIT_DONE:
     setp.ge.u32 %p0, %r3, %r6;
     @%p0 bra EXP_DONE;
 
-    // 512-byte GpuBeamRec -> shl 9!
     cvt.u64.u32 %rd15, %r3; shl.b64 %rd15, %rd15, 9; add.u64 %rd15, %rd0, %rd15;
     ld.global.u32 %r7, [%rd15 + 16];
     setp.ne.u32 %p1, %r7, 0;
@@ -800,8 +774,8 @@ INIT_DONE:
     mov.u64 %rd18, sh_bwords;
     mov.u64 %rd19, sh_meta;
     mov.u64 %rd20, sh_fmeta;
+    mov.u64 %rd33, sh_hist;
 
-    // Parallel load up to 123 beam words into shared memory!
     setp.lt.u32 %p2, %r4, 123;
     @!%p2 bra SKIP_BW;
     cvt.u64.u32 %rd21, %r4; shl.b64 %rd21, %rd21, 2;
@@ -810,6 +784,7 @@ INIT_DONE:
     add.u64 %rd23, %rd18, %rd21;
     st.shared.u32 [%rd23], %r8;
 SKIP_BW:
+    bar.sync 0;
 
     setp.eq.u32 %p3, %r4, 0;
     @!%p3 bra META_SYNC;
@@ -823,15 +798,39 @@ SKIP_BW:
     mov.u32 %r10, 0;
     st.shared.u32 [%rd19 + 16], %r10;
 
+    // Extract last up to 10 content words with forward a2a_fwd edges into sh_hist!
+    mov.u32 %r31, 0;                    // hist_cnt
+    mov.u32 %r32, %r9;                  // scan backwards from len-1 down to 0
+HIST_EXT:
+    setp.eq.u32 %p4, %r32, 0;
+    setp.ge.u32 %p5, %r31, 10;
+    or.pred %p4, %p4, %p5;
+    @%p4 bra HIST_DONE;
+    sub.u32 %r32, %r32, 1;
+    cvt.u64.u32 %rd21, %r32; shl.b64 %rd21, %rd21, 2; add.u64 %rd21, %rd18, %rd21;
+    ld.shared.u32 %r33, [%rd21];        // hw
+    setp.ge.u32 %p6, %r33, %r30;        // skip punctuation tokens
+    @%p6 bra HIST_EXT;
+    cvt.u64.u32 %rd22, %r33; shl.b64 %rd22, %rd22, 2; add.u64 %rd22, %rd27, %rd22;
+    ld.global.u32 %r34, [%rd22];        // a2a_cnt[hw]
+    setp.eq.u32 %p6, %r34, 0;
+    @%p6 bra HIST_EXT;
+    cvt.u64.u32 %rd23, %r31; shl.b64 %rd23, %rd23, 2; add.u64 %rd23, %rd33, %rd23;
+    st.shared.u32 [%rd23], %r33;
+    add.u32 %r31, %r31, 1;
+    bra HIST_EXT;
+HIST_DONE:
+    st.shared.u32 [%rd19 + 32], %r31;   // sh_meta[8] = hist_cnt
+
     sub.u32 %r11, %r9, 1;
-    cvt.u64.u32 %rd21, %r11; shl.b64 %rd21, %rd21, 2; add.u64 %rd21, %rd15, %rd21;
-    ld.global.u32 %r12, [%rd21 + 20];
+    cvt.u64.u32 %rd21, %r11; shl.b64 %rd21, %rd21, 2; add.u64 %rd21, %rd18, %rd21;
+    ld.shared.u32 %r12, [%rd21];        // p1
     mov.u32 %r13, 0xFFFFFFFE;
     setp.ge.u32 %p4, %r9, 2;
     @!%p4 bra GOT_P2;
     sub.u32 %r11, %r9, 2;
-    cvt.u64.u32 %rd21, %r11; shl.b64 %rd21, %rd21, 2; add.u64 %rd21, %rd15, %rd21;
-    ld.global.u32 %r13, [%rd21 + 20];
+    cvt.u64.u32 %rd21, %r11; shl.b64 %rd21, %rd21, 2; add.u64 %rd21, %rd18, %rd21;
+    ld.shared.u32 %r13, [%rd21];        // p2
 GOT_P2:
     st.shared.u32 [%rd19 + 24], %r12;
     st.shared.u32 [%rd19 + 28], %r13;
@@ -961,20 +960,19 @@ BI_MERGE_SYNC:
     @%p0 bra EXP_DONE;
 
     cvt.u64.u32 %rd22, %r4; shl.b64 %rd22, %rd22, 2;
-    add.u64 %rd23, %rd16, %rd22; ld.shared.u32 %r9, [%rd23];
-    add.u64 %rd24, %rd17, %rd22; ld.shared.f32 %f5, [%rd24];
+    add.u64 %rd23, %rd16, %rd22; ld.shared.u32 %r9, [%rd23];  // nw
+    add.u64 %rd24, %rd17, %rd22; ld.shared.f32 %f5, [%rd24];  // prob
 
     max.f32 %f5, %f5, 1.0e-9;
     min.f32 %f5, %f5, 1.0;
     lg2.approx.f32 %f6, %f5;
-    mul.f32 %f6, %f6, 0.69314718;       // seq_logp (<= 0 strictly!)
+    mul.f32 %f6, %f6, 0.69314718;       // seq_logp (<= 0)
 
     ld.shared.u32 %r10, [%rd19 + 20];   // len
-    ld.shared.f32 %f1,  [%rd20 + 8];    // b_raw_score
+    ld.shared.f32 %f1,  [%rd20 + 8];    // b_seq_logp_sum
     ld.shared.f32 %f2,  [%rd20 + 12];   // b_ksum
 
-    // Handle <EOS> = 0xFFFFFFFF -> exact separated Information-Theory score:
-    //   rank = (seq_logp_sum + seq_logp) / len + knowledge_sum / sqrt(len)
+    // Handle <EOS> = 0xFFFFFFFF -> separated Information Theory score!
     setp.eq.u32 %p1, %r9, 0xFFFFFFFF;
     @!%p1 bra NOT_EOS;
     setp.lt.u32 %p2, %r10, 5;
@@ -983,11 +981,11 @@ BI_MERGE_SYNC:
     setp.ge.u32 %p3, %r11, %r2;
     @%p3 bra EXP_DONE;
 
-    add.f32 %f7, %f1, %f6;              // seq_logp_sum + eos_logp
-    cvt.rn.f32.u32 %f8, %r10;           // float(len)
-    div.approx.f32 %f7, %f7, %f8;       // mean fluency per token
-    rsqrt.approx.f32 %f9, %f8;          // 1 / sqrt(len)
-    fma.rn.f32 %f7, %f2, %f9, %f7;      // mean_fluency + knowledge_sum / sqrt(len)
+    add.f32 %f7, %f1, %f6;
+    cvt.rn.f32.u32 %f8, %r10;
+    div.approx.f32 %f7, %f7, %f8;
+    rsqrt.approx.f32 %f9, %f8;
+    fma.rn.f32 %f7, %f2, %f9, %f7;
     ld.global.u32 %r12, [%rd15 + 12];
     cvt.u64.u32 %rd25, %r11; shl.b64 %rd25, %rd25, 9; add.u64 %rd25, %rd12, %rd25;
     st.global.f32 [%rd25],      %f7;
@@ -1017,8 +1015,7 @@ NOT_EOS:
     or.pred %p3, %p3, %p4;
     @%p3 bra EXP_DONE;
 
-    // Scan beam history for: (1) whether nw already used (drains kfield),
-    // AND (2) pure graph cycle guard: forbid repeating exact (p1, nw) bigram!
+    // Scan beam history for: (1) used flag, (2) pure graph bigram cycle guard
     mov.u32 %r14, 0;
     mov.u32 %r15, 0;
     mov.u32 %r25, 0;
@@ -1040,33 +1037,113 @@ USED_DONE:
     setp.ne.u32 %p10, %r25, 0;
     @%p10 bra EXP_DONE;
 
+    // -------------------------------------------------------------------------
+    // CROSS-CHECK 1 + 3: Live 3-Phase Question Anchor (Early/Mid/Late blend!)
+    // -------------------------------------------------------------------------
     cvt.u64.u32 %rd21, %r9; shl.b64 %rd21, %rd21, 2;
-    mov.f32 %f8, 0.0;
-    setp.eq.u32 %p7, %r15, 0;
-    @!%p7 bra SKIP_KF;
-    add.u64 %rd22, %rd9, %rd21;
-    ld.global.f32 %f8, [%rd22];
-SKIP_KF:
+    mov.f32 %f8, 0.0;                   // kf_q + kf_hist
+    setp.eq.u32 %p7, %r15, 0;           // only energize unemitted words
+    @!%p7 bra SKIP_3WAY;
+
+    add.u64 %rd22, %rd9,  %rd21; ld.global.f32 %f17, [%rd22]; // kf_early
+    add.u64 %rd22, %rd31, %rd21; ld.global.f32 %f18, [%rd22]; // kf_mid
+    add.u64 %rd22, %rd32, %rd21; ld.global.f32 %f19, [%rd22]; // kf_late
+    mul.f32    %f8, %f17, %f14;
+    fma.rn.f32 %f8, %f18, %f15, %f8;
+    fma.rn.f32 %f8, %f19, %f16, %f8;    // kf_q = w_e*kf_e + w_m*kf_m + w_l*kf_l
+
+    // -------------------------------------------------------------------------
+    // CROSS-CHECK 2: TRUE 3-WAY INTERSECTION (Q-BASIN AND H_t FORWARD RESONANCE!)
+    //   History resonance ONLY fires when nw ALSO lies inside Question Q's
+    //   Sphere-4 basin (d_kf_early + d_kf_mid + d_kf_late > 0, i.e., kf_q > 0)!
+    //   Prevents runaway off-topic / foreign-language self-attention echo chambers!
+    // -------------------------------------------------------------------------
+    setp.le.f32 %p11, %f8, 0.0;         // TRUE AND-GATE WITH QUESTION BASIN Q!
+    @%p11 bra SKIP_3WAY;
+    setp.ge.u32 %p11, %r9, %r30;        // skip punctuation for a2a resonance
+    @%p11 bra SKIP_3WAY;
+    ld.shared.u32 %r31, [%rd19 + 32];   // hist_cnt
+    setp.eq.u32 %p11, %r31, 0;
+    @%p11 bra SKIP_3WAY;
+
+    add.u64 %rd22, %rd30, %rd21;
+    ld.global.f32 %f20, [%rd22];        // log_aw_hits[nw]
+    setp.lt.f32 %p11, %f20, -0.5;
+    @%p11 bra SKIP_3WAY;
+
+    mov.f32 %f21, 0.0;                  // hist_pmi_sum
+    mov.u32 %r32, 0;                    // m = 0
+HRES_LOOP:
+    setp.ge.u32 %p11, %r32, %r31;
+    @%p11 bra HRES_DONE;
+
+    cvt.u64.u32 %rd22, %r32; shl.b64 %rd22, %rd22, 2; add.u64 %rd22, %rd33, %rd22;
+    ld.shared.u32 %r33, [%rd22];        // hw = sh_hist[m]
+    cvt.u64.u32 %rd23, %r33; shl.b64 %rd23, %rd23, 2;
+    add.u64 %rd24, %rd26, %rd23; ld.global.u32 %r34, [%rd24]; // a2a_off
+    add.u64 %rd24, %rd27, %rd23; ld.global.u32 %r35, [%rd24]; // a2a_cnt (<= 256)
+    add.u64 %rd24, %rd28, %rd23; ld.global.f32 %f17, [%rd24]; // a2a_invtot
+
+    // Binary search [lo=0, hi=cnt) inside sorted d_a2a_edges[off .. off+cnt-1]!
+    mov.u32 %r36, 0;                    // lo
+    mov.u32 %r37, %r35;                 // hi
+BS_LOOP:
+    setp.ge.u32 %p12, %r36, %r37;
+    @%p12 bra HRES_NEXT;
+    add.u32 %r22, %r36, %r37;
+    shr.u32 %r22, %r22, 1;              // mid
+    add.u32 %r23, %r34, %r22;           // off + mid
+    cvt.u64.u32 %rd25, %r23; shl.b64 %rd25, %rd25, 3; add.u64 %rd25, %rd29, %rd25;
+    ld.global.v2.u32 {%r24, %r27}, [%rd25]; // target_wid, fwd_count
+    setp.eq.u32 %p13, %r24, %r9;
+    @%p13 bra BS_HIT;
+    setp.lt.u32 %p13, %r24, %r9;
+    @%p13 bra BS_GO_RIGHT;
+    mov.u32 %r37, %r22;                 // hi = mid
+    bra BS_LOOP;
+BS_GO_RIGHT:
+    add.u32 %r36, %r22, 1;              // lo = mid + 1
+    bra BS_LOOP;
+
+BS_HIT:
+    cvt.rn.f32.u32 %f18, %r27;
+    lg2.approx.f32 %f18, %f18;
+    mul.f32 %f18, %f18, 0.69314718;     // ln(fwd_count)
+    add.f32 %f18, %f18, %f17;           // + log(N / tot_fwd(hw))
+    sub.f32 %f18, %f18, %f20;           // - log_aw_hits[nw]
+    max.f32 %f18, %f18, 0.0;
+    add.f32 %f21, %f21, %f18;
+
+HRES_NEXT:
+    add.u32 %r32, %r32, 1;
+    bra HRES_LOOP;
+
+HRES_DONE:
+    // Mean forward history PMI across H_t!
+    cvt.rn.f32.u32 %f19, %r31;
+    div.approx.f32 %f21, %f21, %f19;
+    add.f32 %f8, %f8, %f21;             // total_kf = kf_q(phase) + R_hist(H_t -> nw)!
+
+SKIP_3WAY:
     add.u64 %rd23, %rd10, %rd21;
     ld.global.u32 %r23, [%rd23];
     ld.global.u32 %r24, [%rd15 + 12];
     or.b32 %r24, %r24, %r23;
 
-    // Candidate rank = (seq_logp_sum + seq_logp) / (len+1) + (ksum + kf) / sqrt(len+1)
     add.f32 %f9,  %f1, %f6;             // new_seq_logp_sum
     add.f32 %f10, %f2, %f8;             // new_ksum
     add.u32 %r27, %r10, 1;
-    cvt.rn.f32.u32 %f11, %r27;          // float(len+1)
-    div.approx.f32 %f7, %f9, %f11;      // mean fluency
-    rsqrt.approx.f32 %f11, %f11;        // 1 / sqrt(len+1)
-    fma.rn.f32 %f7, %f10, %f11, %f7;    // rank score for pruning!
+    cvt.rn.f32.u32 %f11, %r27;
+    div.approx.f32 %f7, %f9, %f11;
+    rsqrt.approx.f32 %f11, %f11;
+    fma.rn.f32 %f7, %f10, %f11, %f7;
 
-    st.global.f32 [%rd14],      %f7;    // +0: rank_score (for argmax pruning)
-    st.global.f32 [%rd14 + 4],  %f8;    // +4: kf delta
-    st.global.u32 [%rd14 + 8],  %r3;    // +8: parent_beam
-    st.global.u32 [%rd14 + 12], %r9;    // +12: next_wid
-    st.global.u32 [%rd14 + 16], %r24;   // +16: next_mask
-    st.global.f32 [%rd14 + 20], %f9;    // +20: new_seq_logp_sum (exact!)
+    st.global.f32 [%rd14],      %f7;
+    st.global.f32 [%rd14 + 4],  %f8;
+    st.global.u32 [%rd14 + 8],  %r3;
+    st.global.u32 [%rd14 + 12], %r9;
+    st.global.u32 [%rd14 + 16], %r24;
+    st.global.f32 [%rd14 + 20], %f9;
 
 EXP_DONE:
     ret;
@@ -1165,7 +1242,6 @@ PR_PICK:
     cvt.u64.u32 %rd16, %r3;  shl.b64 %rd16, %rd16, 9; add.u64 %rd16, %rd3, %rd16;
     ld.global.u32 %r13, [%rd15 + 8];
 
-    // Parallel copy of up to 123 parent words by threads 0..122!
     setp.lt.u32 %p0, %r0, %r13;
     @!%p0 bra PR_HDR;
     cvt.u64.u32 %rd17, %r0; shl.b64 %rd17, %rd17, 2;
@@ -1177,15 +1253,14 @@ PR_PICK:
 PR_HDR:
     setp.eq.u32 %p1, %r0, 0;
     @!%p1 bra PR_NEXT;
-    // Load exact new_seq_logp_sum from StepCand[+20] before consuming!
     ld.global.f32 %f6, [%rd14 + 20];
     mov.f32 %f7, -2.0e30;
     st.global.f32 [%rd14], %f7;
     ld.global.f32 %f7, [%rd15 + 4];
     add.f32 %f7, %f7, %f5;
     add.u32 %r15, %r13, 1;
-    st.global.f32 [%rd16],      %f6;    // exact seq_logp_sum!
-    st.global.f32 [%rd16 + 4],  %f7;    // exact knowledge_sum!
+    st.global.f32 [%rd16],      %f6;
+    st.global.f32 [%rd16 + 4],  %f7;
     st.global.u32 [%rd16 + 8],  %r15;
     st.global.u32 [%rd16 + 12], %r12;
     mov.u32 %r16, 0;
@@ -1206,8 +1281,7 @@ PRUNE_DONE:
 }
 
 // -----------------------------------------------------------------------------
-// Kernel 7: gpu_finalize_streams (512-byte GpuBeamRec -> shl 9, 128 u32s!)
-//   Normalizes active beams by exact len before appending, then selects Top-32!
+// Kernel 7: gpu_finalize_streams
 // -----------------------------------------------------------------------------
 .visible .entry gpu_finalize_streams(
     .param .u64 p_beams_cur,
@@ -1256,7 +1330,6 @@ APP_LOOP:
     or.pred %p3, %p3, %p4;
     @%p3 bra APP_NEXT;
     cvt.u64.u32 %rd7, %r3; shl.b64 %rd7, %rd7, 9; add.u64 %rd7, %rd2, %rd7;
-    // Copy 128 x uint32 (512 bytes), normalizing score by exact len!
     mov.u32 %r7, 0;
 COPY_B128:
     setp.ge.u32 %p5, %r7, 128;
@@ -1267,12 +1340,12 @@ COPY_B128:
     add.u32 %r7, %r7, 1;
     bra COPY_B128;
 COPY_BDONE:
-    ld.global.f32 %f6, [%rd6];          // seq_logp_sum
-    ld.global.f32 %f5, [%rd6 + 4];      // knowledge_sum
-    cvt.rn.f32.u32 %f7, %r5;            // float(len)
-    div.approx.f32 %f6, %f6, %f7;       // mean fluency
-    rsqrt.approx.f32 %f7, %f7;          // 1 / sqrt(len)
-    fma.rn.f32 %f6, %f5, %f7, %f6;      // mean_fluency + knowledge_sum / sqrt(len)
+    ld.global.f32 %f6, [%rd6];
+    ld.global.f32 %f5, [%rd6 + 4];
+    cvt.rn.f32.u32 %f7, %r5;
+    div.approx.f32 %f6, %f6, %f7;
+    rsqrt.approx.f32 %f7, %f7;
+    fma.rn.f32 %f6, %f5, %f7, %f6;
     st.global.f32 [%rd7], %f6;
     add.u32 %r3, %r3, 1;
 APP_NEXT:
@@ -1340,7 +1413,6 @@ FS_PICK:
     or.pred %p6, %p6, %p7;
     @%p6 bra FSEL_DONE;
 
-    // Parallel copy 128 x uint32 (512 bytes) by threads 0..127!
     cvt.u64.u32 %rd16, %r10; shl.b64 %rd16, %rd16, 9; add.u64 %rd16, %rd2, %rd16;
     cvt.u64.u32 %rd17, %r4;  shl.b64 %rd17, %rd17, 9; add.u64 %rd17, %rd4, %rd17;
     setp.lt.u32 %p0, %r1, 128;
@@ -1364,35 +1436,48 @@ FSEL_DONE:
 }
 
 // -----------------------------------------------------------------------------
-// Kernel 8: gpu_clear_touched
+// Kernel 8: gpu_clear_touched_3way
+//   Resets ALL 3-phase accumulators & knowledge fields for touched words!
 // -----------------------------------------------------------------------------
-.visible .entry gpu_clear_touched(
+.visible .entry gpu_clear_touched_3way(
     .param .u64 p_touched,
     .param .u64 p_touched_cnt,
     .param .u64 p_touched_starts,
     .param .u64 p_tstart_cnt,
     .param .u32 p_max_touched,
     .param .u64 p_acc_energy,
+    .param .u64 p_acc_early,
+    .param .u64 p_acc_mid,
+    .param .u64 p_acc_late,
     .param .u64 p_acc_mask,
     .param .u64 p_kfield,
+    .param .u64 p_kf_early,
+    .param .u64 p_kf_mid,
+    .param .u64 p_kf_late,
     .param .u64 p_concept_mask,
     .param .u64 p_start_energy
 )
 {
     .reg .pred %p<3>;
     .reg .u32  %r<9>;
-    .reg .u64  %rd<14>;
+    .reg .u64  %rd<20>;
 
-    ld.param.u64 %rd0, [p_touched];
-    ld.param.u64 %rd1, [p_touched_cnt];
-    ld.param.u64 %rd2, [p_touched_starts];
-    ld.param.u64 %rd3, [p_tstart_cnt];
-    ld.param.u32 %r0,  [p_max_touched];
-    ld.param.u64 %rd4, [p_acc_energy];
-    ld.param.u64 %rd5, [p_acc_mask];
-    ld.param.u64 %rd6, [p_kfield];
-    ld.param.u64 %rd7, [p_concept_mask];
-    ld.param.u64 %rd8, [p_start_energy];
+    ld.param.u64 %rd0,  [p_touched];
+    ld.param.u64 %rd1,  [p_touched_cnt];
+    ld.param.u64 %rd2,  [p_touched_starts];
+    ld.param.u64 %rd3,  [p_tstart_cnt];
+    ld.param.u32 %r0,   [p_max_touched];
+    ld.param.u64 %rd4,  [p_acc_energy];
+    ld.param.u64 %rd5,  [p_acc_early];
+    ld.param.u64 %rd6,  [p_acc_mid];
+    ld.param.u64 %rd7,  [p_acc_late];
+    ld.param.u64 %rd8,  [p_acc_mask];
+    ld.param.u64 %rd9,  [p_kfield];
+    ld.param.u64 %rd10, [p_kf_early];
+    ld.param.u64 %rd11, [p_kf_mid];
+    ld.param.u64 %rd12, [p_kf_late];
+    ld.param.u64 %rd13, [p_concept_mask];
+    ld.param.u64 %rd14, [p_start_energy];
 
     mov.u32 %r1, %ctaid.x;
     mov.u32 %r2, %ntid.x;
@@ -1403,24 +1488,30 @@ FSEL_DONE:
     setp.ge.u32 %p0, %r4, %r5;
     @%p0 bra CLR_STARTS;
 
-    cvt.u64.u32 %rd9, %r4; shl.b64 %rd9, %rd9, 4; add.u64 %rd9, %rd0, %rd9;
-    ld.global.u32 %r6, [%rd9];
-    cvt.u64.u32 %rd10, %r6; shl.b64 %rd10, %rd10, 2;
+    cvt.u64.u32 %rd15, %r4; shl.b64 %rd15, %rd15, 4; add.u64 %rd15, %rd0, %rd15;
+    ld.global.u32 %r6, [%rd15];
+    cvt.u64.u32 %rd16, %r6; shl.b64 %rd16, %rd16, 2;
     mov.u32 %r7, 0;
-    add.u64 %rd11, %rd4, %rd10; st.global.u32 [%rd11], %r7;
-    add.u64 %rd11, %rd5, %rd10; st.global.u32 [%rd11], %r7;
-    add.u64 %rd11, %rd6, %rd10; st.global.u32 [%rd11], %r7;
-    add.u64 %rd11, %rd7, %rd10; st.global.u32 [%rd11], %r7;
+    add.u64 %rd17, %rd4,  %rd16; st.global.u32 [%rd17], %r7;
+    add.u64 %rd17, %rd5,  %rd16; st.global.u32 [%rd17], %r7;
+    add.u64 %rd17, %rd6,  %rd16; st.global.u32 [%rd17], %r7;
+    add.u64 %rd17, %rd7,  %rd16; st.global.u32 [%rd17], %r7;
+    add.u64 %rd17, %rd8,  %rd16; st.global.u32 [%rd17], %r7;
+    add.u64 %rd17, %rd9,  %rd16; st.global.u32 [%rd17], %r7;
+    add.u64 %rd17, %rd10, %rd16; st.global.u32 [%rd17], %r7;
+    add.u64 %rd17, %rd11, %rd16; st.global.u32 [%rd17], %r7;
+    add.u64 %rd17, %rd12, %rd16; st.global.u32 [%rd17], %r7;
+    add.u64 %rd17, %rd13, %rd16; st.global.u32 [%rd17], %r7;
 
 CLR_STARTS:
     ld.global.u32 %r8, [%rd3]; min.u32 %r8, %r8, %r0;
     setp.ge.u32 %p1, %r4, %r8;
     @%p1 bra CLR_DONE;
-    cvt.u64.u32 %rd12, %r4; shl.b64 %rd12, %rd12, 2; add.u64 %rd12, %rd2, %rd12;
-    ld.global.u32 %r6, [%rd12];
-    cvt.u64.u32 %rd13, %r6; shl.b64 %rd13, %rd13, 2;
+    cvt.u64.u32 %rd18, %r4; shl.b64 %rd18, %rd18, 2; add.u64 %rd18, %rd2, %rd18;
+    ld.global.u32 %r6, [%rd18];
+    cvt.u64.u32 %rd19, %r6; shl.b64 %rd19, %rd19, 2;
     mov.u32 %r7, 0;
-    add.u64 %rd11, %rd8, %rd13; st.global.u32 [%rd11], %r7;
+    add.u64 %rd17, %rd14, %rd19; st.global.u32 [%rd17], %r7;
 
 CLR_DONE:
     ret;

@@ -228,7 +228,7 @@ public:
         draw_text(16, 28,
                   st.generative_mode
                       ? (st.gen_on_gpu
-                             ? "100% GPU CUDA PTX | 0 TEXT BLOBS | PURE SYNTHESIS"
+                             ? "3-WAY GPU LOOP (Q-ANCHOR + HIST + PHASE) | 0 TEXT"
                              : "PHASE 2: ZERO TEXT BLOBS | PURE GEOMETRIC SYNTHESIS")
                       : "0:CHARS(1.24)<->TOK<->1:WORDS->2:POS->3:SYN->4:CORE",
                   st.generative_mode ? 110 : 142,
