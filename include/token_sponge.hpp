@@ -198,10 +198,10 @@ public:
                 best_wid = kv.first;
             }
         }
-        // Require strong geometric overlap (>50% matching character-pair density & edit distance <= 2)
+        // Pick highest-collision carved spelling tunnel within edit distance <= 2 (zero magic thresholds!)
         if (best_wid == 0xFFFFFFFFu) return 0xFFFFFFFFu;
         const std::string& bw = lex.id_to_word[best_wid];
-        if (edit_distance_small(low, bw) <= 2 && best_sc > 0.08f) return best_wid;
+        if (edit_distance_small(low, bw) <= 2) return best_wid;
         return 0xFFFFFFFFu;
     }
 
