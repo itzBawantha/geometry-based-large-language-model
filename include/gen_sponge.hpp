@@ -504,18 +504,11 @@ public:
         std::sort(finished_streams.begin(), finished_streams.end(),
                   [](const GenBeam& a, const GenBeam& b) { return a.score > b.score; });
 
-        // Deduplicate top-8 diverse freshly synthesized sentences!
+        // Deduplicate top-8 diverse freshly synthesized sentences (preserving natural punctuation & newlines!)
         std::unordered_set<std::string> seen_txt;
         for (const auto& fs : finished_streams) {
-            std::string sent;
-            for (size_t i = 0; i < fs.ws.size(); ++i) {
-                if (i > 0) sent.push_back(' ');
-                std::string w = lex.id_to_word[fs.ws[i]];
-                if (i == 0 && !w.empty()) w[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(w[0])));
-                sent += w;
-            }
-            if (!sent.empty() && sent.back() != '.') sent.push_back('.');
-            if (!seen_txt.insert(sent).second) continue;
+            std::string sent = format_tokens_natural(fs.ws, lex);
+            if (sent.empty() || !seen_txt.insert(sent).second) continue;
 
             GeneratedStream gs;
             gs.word_ids = fs.ws;

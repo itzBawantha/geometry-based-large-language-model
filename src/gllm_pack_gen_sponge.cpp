@@ -89,7 +89,10 @@ struct OpenerRec {
 
 struct Lexicon {
     uint32_t num_words = 0;
+    uint32_t base_word_count = 0;
     std::vector<uint8_t> primary_pos;
+    std::vector<uint16_t> pos_mask;
+    std::vector<std::string> id_to_word;
     std::unordered_map<std::string, uint32_t> word_to_id;
 
     bool load(const std::string& path) {
@@ -114,6 +117,8 @@ struct Lexicon {
             primary_pos[i] = pid;
             word_to_id.emplace(w, i);
         }
+        // Append 96 Sphere-0 punctuation & newline token slots right above Kaikki words!
+        gllm::append_sphere0_punct_tokens(*this);
         return true;
     }
 
@@ -123,24 +128,29 @@ struct Lexicon {
         size_t i = 0, n = text.size();
         std::string low;
         while (i < n) {
-            while (i < n && !std::isalnum(static_cast<unsigned char>(text[i]))) ++i;
-            if (i >= n) break;
-            size_t s = i;
-            while (i < n && (std::isalnum(static_cast<unsigned char>(text[i])) ||
-                             (text[i] == '\'' && i + 1 < n && std::isalpha(static_cast<unsigned char>(text[i + 1]))))) {
+            unsigned char ch = static_cast<unsigned char>(text[i]);
+            if (std::isalnum(ch)) {
+                size_t s = i;
+                while (i < n && (std::isalnum(static_cast<unsigned char>(text[i])) ||
+                                 (text[i] == '\'' && i + 1 < n && std::isalpha(static_cast<unsigned char>(text[i + 1]))))) {
+                    ++i;
+                }
+                size_t len = i - s;
+                low.resize(len);
+                for (size_t k = 0; k < len; ++k) {
+                    low[k] = static_cast<char>(std::tolower(static_cast<unsigned char>(text[s + k])));
+                }
+                auto it = word_to_id.find(low);
+                if (it != word_to_id.end()) {
+                    out.push_back({it->second, primary_pos[it->second]});
+                }
+            } else if (gllm::is_kept_punct(text[i])) {
+                uint32_t cid = gllm::char_to_node_id(text[i]);
+                out.push_back({base_word_count + cid, 11u});
+                ++i;
+            } else {
                 ++i;
             }
-            size_t len = i - s;
-            low.resize(len);
-            for (size_t k = 0; k < len; ++k) {
-                low[k] = static_cast<char>(std::tolower(static_cast<unsigned char>(text[s + k])));
-            }
-            auto it = word_to_id.find(low);
-            if (it != word_to_id.end()) {
-                out.push_back({it->second, primary_pos[it->second]});
-            }
-            // Note: in zero-text-blob mode, only real Sphere-1 dictionary words enter the word graph
-            // (numbers 0..999999 that aren't in Kaikki still exist if present in Kaikki, which has 0..2100+ & numbers!)
         }
     }
 };
@@ -248,10 +258,10 @@ int main(int argc, char** argv) {
     std::cout << "[GEN-PACK] Loaded " << lex.num_words << " Kaikki words. Carving ZERO-TEXT-BLOB generative sponge...\n" << std::flush;
 
     std::vector<uint32_t> aw_hits(lex.num_words, 0u);
-    std::vector<uint64_t> raw_q2a;   raw_q2a.reserve(120000000);
-    std::vector<uint64_t> raw_q2s;   raw_q2s.reserve(10000000);
-    std::vector<uint64_t> raw_bi;    raw_bi.reserve(35000000);
-    std::vector<TriRaw>   raw_tri;   raw_tri.reserve(35000000);
+    std::vector<uint64_t> raw_q2a;   raw_q2a.reserve(385000000);
+    std::vector<uint64_t> raw_q2s;   raw_q2s.reserve(12000000);
+    std::vector<uint64_t> raw_bi;    raw_bi.reserve(64000000);
+    std::vector<TriRaw>   raw_tri;   raw_tri.reserve(64000000);
 
     std::unordered_map<uint32_t, std::array<uint32_t, kNumPos>> opener_pos;
     uint64_t pos_to_syn[kNumPos][kNumSyn] = {};
@@ -286,15 +296,14 @@ int main(int argc, char** argv) {
             std::string a = unescape_newlines(line.substr(tab + 1));
             if (q.empty() || a.empty()) continue;
 
-            // Keep first 1-2 crisp sentences of long essays for tight factual/syntactic carving (up to 40 tokens)
+            // FULL UNTRUNCATED Q&A CARVING WITH ALL PUNCTUATION & NEWLINES PRESERVED!
             lex.tokenize(q, q_toks);
             lex.tokenize(a, a_toks);
             if (q_toks.empty() || a_toks.empty()) continue;
-            if (a_toks.size() > 40) a_toks.resize(40);
-            if (q_toks.size() > 24) q_toks.resize(24);
 
-            // Sphere 0: Character flows
-            if (fqa % 4 == 0) { carve_chars(q); carve_chars(a); }
+            // Sphere 0: Character flows (every full Q&A!)
+            carve_chars(q);
+            carve_chars(a);
 
             // Sphere 2: Pure opener -> answer start POS
             uint8_t ap = a_toks[0].pos;

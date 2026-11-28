@@ -67,12 +67,12 @@ static_assert(sizeof(GpuTriHashSlot) == 16, "GpuTriHashSlot must be 16 bytes");
 
 class GpuGenerativeEngine {
 public:
-    static constexpr uint32_t kTriHashPow   = 20u;
-    static constexpr uint32_t kTriHashSize  = 1u << kTriHashPow; // 1,048,576 slots (~51% load!)
-    static constexpr uint32_t kTriHashMask  = kTriHashSize - 1u;
     static constexpr uint32_t kTriEmptySent = 0xFFFFFFFDu;
     static constexpr uint32_t kMaxTouched   = 262144u;
     static constexpr uint32_t kMaxFinished  = 512u;
+
+    uint32_t tri_hash_size = 1u << 20;
+    uint32_t tri_hash_mask = (1u << 20) - 1u;
 
     CUmodule   mod = nullptr;
     CUfunction fn_pour = nullptr, fn_collect = nullptr, fn_top48 = nullptr;
@@ -107,10 +107,10 @@ public:
     float    last_gpu_ms = 0.0f;
     bool     ready = false;
 
-    static inline uint32_t tri_hash(uint32_t w1, uint32_t w2) {
+    static inline uint32_t tri_hash(uint32_t w1, uint32_t w2, uint32_t mask) {
         uint32_t h = (w1 * 2654435761u) ^ (w2 * 2246822519u);
         h ^= (h >> 16);
-        return h & kTriHashMask;
+        return h & mask;
     }
 
     bool init_module() {
@@ -237,17 +237,20 @@ public:
             alloc_zero(d_bos_edges, 16);
         }
 
-        // 2. GPU open-addressing trigram hash table (1,048,576 slots, O(1) probe on GPU!)
-        std::vector<GpuTriHashSlot> htab(kTriHashSize, {kTriEmptySent, 0u, 0u, 0u});
+        // 2. Dynamically-sized GPU open-addressing trigram hash table (<= 50% load factor, O(1) probe on GPU!)
+        tri_hash_size = 1u << 20;
+        while (tri_hash_size < gs.tri_spans.size() * 2u) tri_hash_size <<= 1;
+        tri_hash_mask = tri_hash_size - 1u;
+        std::vector<GpuTriHashSlot> htab(tri_hash_size, {kTriEmptySent, 0u, 0u, 0u});
         std::vector<GpuTriSpanRec>  tspans(gs.tri_spans.size());
         uint32_t max_probe = 0;
         for (uint32_t i = 0; i < gs.tri_spans.size(); ++i) {
             const auto& ts = gs.tri_spans[i];
             tspans[i] = {ts.edge_off, ts.edge_cnt, 1.0f / static_cast<float>(std::max<uint32_t>(1u, ts.total_count)), 0u};
-            uint32_t slot = tri_hash(ts.w1, ts.w2);
+            uint32_t slot = tri_hash(ts.w1, ts.w2, tri_hash_mask);
             uint32_t pr = 0;
             while (htab[slot].w1 != kTriEmptySent) {
-                slot = (slot + 1u) & kTriHashMask;
+                slot = (slot + 1u) & tri_hash_mask;
                 pr++;
             }
             if (pr > max_probe) max_probe = pr;
@@ -387,7 +390,7 @@ public:
         // 5. 25-Step Parallel 28-Beam Trigram/Bigram Walk — 100% ON GPU!
         CUdeviceptr cur_b = d_beams_a, nxt_b = d_beams_b;
         CUdeviceptr cur_n = d_nbeams_a, nxt_n = d_nbeams_b;
-        uint32_t hmask = kTriHashMask, max_fin = kMaxFinished;
+        uint32_t hmask = tri_hash_mask, max_fin = kMaxFinished;
         int steps = std::min(26, max_gen_words);
         for (int step = 1; step < steps; ++step) {
             void* a_exp[] = {&cur_b, &cur_n, &nw, &d_bi_off, &d_bi_cnt, &d_bi_invtot, &d_bi_edges,
@@ -431,26 +434,20 @@ public:
             res.top_concepts.push_back({h_concepts[i].wid, h_concepts[i].energy, h_concepts[i].drops, h_concepts[i].mask});
         }
 
-        // Map winning integer word_ids to display text via kaikki_lexicon.bin
+        // Map winning integer word_ids + punctuation tokens to natural text via kaikki_lexicon.bin
         std::unordered_set<std::string> seen_txt;
         for (uint32_t i = 0; i < h_top_s_cnt; ++i) {
             const auto& bm = h_streams[i];
             uint32_t blen = std::min<uint32_t>(bm.len, 27u);
             if (blen < 3) continue;
-            std::string sent;
             std::vector<uint32_t> wids;
             wids.reserve(blen);
             for (uint32_t j = 0; j < blen; ++j) {
                 uint32_t w = bm.words[j];
-                if (w >= lex.num_words) continue;
-                wids.push_back(w);
-                if (j > 0) sent.push_back(' ');
-                std::string ws = lex.id_to_word[w];
-                if (j == 0 && !ws.empty()) ws[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(ws[0])));
-                sent += ws;
+                if (w < lex.num_words) wids.push_back(w);
             }
-            if (!sent.empty() && sent.back() != '.') sent.push_back('.');
-            if (!seen_txt.insert(sent).second) continue;
+            std::string sent = format_tokens_natural(wids, lex);
+            if (sent.empty() || !seen_txt.insert(sent).second) continue;
 
             GeneratedStream gso;
             gso.word_ids = std::move(wids);

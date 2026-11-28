@@ -379,6 +379,7 @@ static void add_wire_sphere(std::vector<LineVert>& out, float radius, float r, f
 // -----------------------------------------------------------------------------
 struct Lexicon {
     uint32_t num_words = 0;
+    uint32_t base_word_count = 0;
     std::vector<uint8_t>  primary_pos;
     std::vector<uint16_t> pos_mask;
     std::vector<std::string> id_to_word;
@@ -414,7 +415,9 @@ struct Lexicon {
             id_to_word[i].assign(wbuf, wlen);
             word_to_id.emplace(id_to_word[i], i);
         }
-        return ifs.good();
+        bool ok = ifs.good();
+        if (ok) gllm::append_sphere0_punct_tokens(*this);
+        return ok;
     }
 
     struct Tok { std::string raw; std::string lower; uint32_t word_id; uint8_t pos; };
