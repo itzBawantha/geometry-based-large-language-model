@@ -36,4 +36,7 @@ g++ -std=c++17 -O3 -Wall -Wextra "${ROOT}/src/gllm_talk_bench.cpp" -o "${ROOT}/b
 echo "[BUILD] Compiling gllm_pack_sponge..."
 g++ -std=c++17 -O3 -Wall -Wextra "${ROOT}/src/gllm_pack_sponge.cpp" -o "${ROOT}/bin/gllm_pack_sponge"
 
-echo "[BUILD] Done: bin/gllm_train, bin/gllm_eval, bin/gllm_inspect, bin/gllm_bench, bin/gllm_viz, bin/gllm_pyramid, bin/gllm_hierarchy, bin/gllm_merge, bin/gllm_talk_viz, bin/gllm_talk_bench, bin/gllm_pack_sponge"
+echo "[BUILD] Compiling gllm_pack_gen_sponge..."
+g++ -std=c++17 -O3 -Wall -Wextra "${ROOT}/src/gllm_pack_gen_sponge.cpp" -o "${ROOT}/bin/gllm_pack_gen_sponge"
+
+echo "[BUILD] Done: bin/gllm_train, bin/gllm_eval, bin/gllm_inspect, bin/gllm_bench, bin/gllm_viz, bin/gllm_pyramid, bin/gllm_hierarchy, bin/gllm_merge, bin/gllm_talk_viz, bin/gllm_talk_bench, bin/gllm_pack_sponge, bin/gllm_pack_gen_sponge"

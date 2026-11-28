@@ -87,7 +87,9 @@ struct TalkHudState {
     uint64_t char_flows        = 0;
     uint32_t chars_emitted     = 0;
     uint32_t chars_total       = 0;
-    std::string token_note; // e.g. typo auto-resolved via Token Sponge!
+    bool     generative_mode   = false;
+    std::string token_note;       // e.g. typo auto-resolved via Token Sponge!
+    std::string top_concepts_str; // Top glowing Sphere-4 concepts (0 stored strings!)
     float    cuda_ms           = 0.0f;
     float    fps               = 0.0f;
     float    stream_rate       = 0.75f;
@@ -219,8 +221,14 @@ public:
 
         // Title Banner (5-Sphere Dual-Sponge Architecture!)
         fill_rect(0, 0, kPanelW - 1, 44, 14, 24, 46, 255);
-        draw_text(16, 8, "GLLM 5-SPHERE TALK", 110, 228, 255, 2);
-        draw_text(16, 28, "0:CHARS(1.24)<->TOK<->1:WORDS->2:POS->3:SYN->4:CORE", 142, 220, 242, 1);
+        draw_text(16, 8, st.generative_mode ? "GLLM 5-SPHERE GEN" : "GLLM 5-SPHERE TALK", 110, 228, 255, 2);
+        draw_text(16, 28,
+                  st.generative_mode
+                      ? "PHASE 2: ZERO TEXT BLOBS | PURE GEOMETRIC SYNTHESIS"
+                      : "0:CHARS(1.24)<->TOK<->1:WORDS->2:POS->3:SYN->4:CORE",
+                  st.generative_mode ? 110 : 142,
+                  st.generative_mode ? 255 : 220,
+                  st.generative_mode ? 195 : 242, 1);
 
         // 5-Sphere Dual-Sponge Telemetry Card
         fill_rect(14, 50, 380, 68, 13, 21, 38, 255);
@@ -233,11 +241,17 @@ public:
         std::snprintf(buf, sizeof(buf), "4.CORE: 128^3 | %u carved | CUDA %.2fms | %.0fFPS",
                       st.carved_voxels, st.cuda_ms, st.fps);
         draw_text(22, 71, buf, 255, 204, 115);
-        std::snprintf(buf, sizeof(buf), "LEARNED: %u QAs | %llu Syntax | %llu CharFlows",
-                      st.qa_processed,
-                      static_cast<unsigned long long>(st.syn_transitions),
-                      static_cast<unsigned long long>(st.char_flows));
-        draw_text(22, 85, buf, 120, 242, 188);
+        if (st.generative_mode) {
+            std::snprintf(buf, sizeof(buf), "STORED STRINGS: 0 (0 B) | %u QAs -> PURE CHANNELS",
+                          st.qa_processed);
+            draw_text(22, 85, buf, 110, 255, 195);
+        } else {
+            std::snprintf(buf, sizeof(buf), "LEARNED: %u QAs | %llu Syntax | %llu CharFlows",
+                          st.qa_processed,
+                          static_cast<unsigned long long>(st.syn_transitions),
+                          static_cast<unsigned long long>(st.char_flows));
+            draw_text(22, 85, buf, 120, 242, 188);
+        }
         std::snprintf(buf, sizeof(buf), "VALVE: %s | OUT:%u/%u ch",
                       st.pos_valve_label.empty() ? "ALL OPEN" : st.pos_valve_label.c_str(),
                       st.chars_emitted, st.chars_total);
@@ -317,13 +331,22 @@ public:
         fill_rect(14, 414, 380, 102, 12, 28, 34, 255);
         stroke_rect(14, 414, 380, 102, 70, 235, 185);
         if (!st.candidates.empty()) {
-            std::snprintf(buf, sizeof(buf), "RAW SPONGE OUTPUT (#%u - CLICK #1-#8 / SCROLL):",
+            std::snprintf(buf, sizeof(buf),
+                          st.generative_mode
+                              ? "SYNTHESIZED (#%u | 0 STORED STRINGS | CLICK #1-#8):"
+                              : "RAW SPONGE OUTPUT (#%u - CLICK #1-#8 / SCROLL):",
                           st.selected_cand + 1u);
             draw_text(22, 422, buf, 95, 248, 195);
         } else {
-            draw_text(22, 422, "RAW SPONGE -> SYNTACTIC SPHERE OUTPUT:", 95, 248, 195);
+            draw_text(22, 422,
+                      st.generative_mode
+                          ? "PURE GENERATIVE 5-SPHERE OUTPUT (0 TEXT BLOBS):"
+                          : "RAW SPONGE -> SYNTACTIC SPHERE OUTPUT:",
+                      95, 248, 195);
         }
-        if (!st.syn_path_str.empty()) {
+        if (st.generative_mode && !st.top_concepts_str.empty()) {
+            draw_text(22, 435, st.top_concepts_str.substr(0, 60), 255, 198, 118);
+        } else if (!st.syn_path_str.empty()) {
             draw_text(22, 435, st.syn_path_str.substr(0, 60), 150, 215, 235);
         }
         if (!st.spoken_sentence.empty()) {
@@ -381,7 +404,11 @@ public:
                     st.fluid_wave_active ? 110 : 68,
                     st.fluid_wave_active ? 255 : 108);
 
-        draw_text(22, 532, "SPONGE CANDIDATES (CLICK #1-#8 TO VIEW FULL ANSWER)", 235, 155, 255);
+        draw_text(22, 532,
+                  st.generative_mode
+                      ? "SYNTHESIZED STREAMS (WORD-BY-WORD | CLICK #1-#8)"
+                      : "SPONGE CANDIDATES (CLICK #1-#8 TO VIEW FULL ANSWER)",
+                  235, 155, 255);
 
         fill_rect(20, 545, 368, 38, 18, 24, 46, 255);
         stroke_rect(20, 545, 368, 38, 65, 88, 138);
