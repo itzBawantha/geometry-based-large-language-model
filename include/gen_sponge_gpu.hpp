@@ -1,14 +1,15 @@
 #pragma once
 
 // =============================================================================
-// Phase 3: 100% GPU-Native 3-Way Continuous Geometric Feedback Loop (`GGEN` v2)
+// Phase 4: 100% GPU-Native Global Comprehension 5-Sphere Engine (`GGEN` v3)
 //
-// Evaluates EVERY candidate next token nw on the RTX A3000 GPU against:
-//   1. Question Anchor (Q): Exact Multi-Drop Bayes Intersection (drops/max_drops)
-//   2. Directional Forward History Resonance (H_t -> nw): 8-step GPU binary
-//      search over sorted a2a_fwd CSR for each beam's last 10 content words!
-//   3. 3-Phase Trajectory (Early / Mid / Late): Smoothly shifts Sphere-4 pull
-//      from Early (0-33%) -> Mid (33-67%) -> Late (67-100%) as step t advances!
+// Combines ALL 4 Global Comprehension mechanisms on NVIDIA GPU VRAM:
+//   1. Joint Compound Question Shape (`qp2a_ht`: (q_i, q_j) -> a_wid)
+//   2. Strict Multi-Drop Intersection Basin (Top-256 concepts; 1-word traps like
+//      paper->scissors are strictly zeroed out when multi-drop hits exist!)
+//   3. Persistent Global State S_t[28][256] (ALL generated words 0..t-1 folded
+//      incrementally in L2 cache -> O(1) read!) + Live Q-Coverage Q_rem[28][24]
+//   4. 4-Gram + Trigram + Bigram Sphere-3 syntax probed in O(1) on GPU!
 // =============================================================================
 
 #include "cuda_driver_min.hpp"
@@ -61,36 +62,50 @@ struct alignas(16) GpuTriHashSlot {
 };
 static_assert(sizeof(GpuTriHashSlot) == 16, "GpuTriHashSlot must be 16 bytes");
 
+struct alignas(16) GpuQPairReq {
+    uint32_t q1;
+    uint32_t q2;
+    uint32_t bitmask;
+    uint32_t pad;
+};
+
 class GpuGenerativeEngine {
 public:
     static constexpr uint32_t kTriEmptySent = 0xFFFFFFFDu;
     static constexpr uint32_t kMaxTouched   = 262144u;
     static constexpr uint32_t kMaxFinished  = 1024u;
-    static constexpr uint32_t kTopConcepts  = 96u;
+    static constexpr uint32_t kBasinSize    = 256u;
 
-    uint32_t tri_hash_size = 1u << 20;
-    uint32_t tri_hash_mask = (1u << 20) - 1u;
+    uint32_t tri_hash_size = 1u << 20, tri_hash_mask = (1u << 20) - 1u;
+    uint32_t quad_hash_size = 0,       quad_hash_mask = 0;
+    uint32_t qp_hash_size = 0,         qp_hash_mask = 0;
 
     CUmodule   mod = nullptr;
-    CUfunction fn_pour = nullptr, fn_collect = nullptr, fn_top96 = nullptr;
+    CUfunction fn_pour = nullptr, fn_qp_pour = nullptr, fn_collect = nullptr, fn_basin = nullptr;
     CUfunction fn_init_beams = nullptr, fn_expand = nullptr, fn_prune = nullptr;
-    CUfunction fn_finalize = nullptr, fn_clear = nullptr;
+    CUfunction fn_update_state = nullptr, fn_finalize = nullptr, fn_clear = nullptr;
     CUevent    ev_s = nullptr, ev_e = nullptr;
 
-    // Static VRAM tables (Zero text blobs!)
+    // Static VRAM tables (0 stored answer strings!)
     CUdeviceptr d_q2a_off = 0, d_q2a_cnt = 0, d_q2a_invpq = 0, d_q2a_ph_edges = 0;
     CUdeviceptr d_q2s_off = 0, d_q2s_cnt = 0, d_q2s_invps = 0, d_q2s_edges = 0;
     CUdeviceptr d_bi_off  = 0, d_bi_cnt  = 0, d_bi_invtot = 0, d_bi_edges  = 0;
     CUdeviceptr d_a2a_off = 0, d_a2a_cnt = 0, d_a2a_invtot = 0, d_a2a_edges = 0;
     CUdeviceptr d_bos_edges = 0;
-    CUdeviceptr d_tri_ht = 0, d_tri_spans = 0, d_tri_edges = 0;
+    CUdeviceptr d_tri_ht = 0,  d_tri_spans = 0,  d_tri_edges = 0;
+    CUdeviceptr d_quad_ht = 0, d_quad_spans = 0, d_quad_edges = 0;
+    CUdeviceptr d_qp_ht = 0,   d_qp_spans = 0,   d_qp_edges = 0;
     CUdeviceptr d_log_aw_hits = 0, d_primary_pos = 0;
 
-    // Per-query working VRAM buffers (3-Phase + History Resonance!)
-    CUdeviceptr d_q_wids = 0, d_log_vp = 0;
+    // Per-query Global Comprehension working VRAM buffers
+    CUdeviceptr d_q_wids = 0, d_qpairs = 0, d_log_vp = 0;
     CUdeviceptr d_acc_energy = 0, d_acc_early = 0, d_acc_mid = 0, d_acc_late = 0;
     CUdeviceptr d_acc_mask = 0, d_start_energy = 0;
-    CUdeviceptr d_kfield = 0, d_kf_early = 0, d_kf_mid = 0, d_kf_late = 0, d_concept_mask = 0;
+    CUdeviceptr d_kfield = 0, d_kf_early = 0, d_kf_mid = 0, d_kf_late = 0;
+    CUdeviceptr d_concept_mask = 0, d_wid_to_slot = 0;
+    CUdeviceptr d_gstate_a = 0, d_gstate_b = 0;
+    CUdeviceptr d_qsat_a = 0,   d_qsat_b = 0;
+    CUdeviceptr d_beam_parent = 0;
     CUdeviceptr d_touched = 0, d_touched_cnt = 0, d_touched_starts = 0, d_tstart_cnt = 0;
     CUdeviceptr d_top_concepts = 0, d_top_cnt = 0;
     CUdeviceptr d_start_scores = 0, d_start_wids = 0;
@@ -106,7 +121,7 @@ public:
     float    last_gpu_ms = 0.0f;
     bool     ready = false;
 
-    static inline uint32_t tri_hash(uint32_t w1, uint32_t w2, uint32_t mask) {
+    static inline uint32_t pair_hash(uint32_t w1, uint32_t w2, uint32_t mask) {
         uint32_t h = (w1 * 2654435761u) ^ (w2 * 2246822519u);
         h ^= (h >> 16);
         return h & mask;
@@ -136,14 +151,16 @@ public:
             std::cerr << "[GPU-GEN PTX JIT ERROR]\n" << err << "\n";
             return false;
         }
-        CU_CHECK(cuModuleGetFunction(&fn_pour,       mod, "gpu_bayes_phase_pour"));
-        CU_CHECK(cuModuleGetFunction(&fn_collect,    mod, "gpu_collect_active"));
-        CU_CHECK(cuModuleGetFunction(&fn_top96,      mod, "gpu_select_top96_phase_kfield"));
-        CU_CHECK(cuModuleGetFunction(&fn_init_beams, mod, "gpu_init_beams"));
-        CU_CHECK(cuModuleGetFunction(&fn_expand,     mod, "gpu_beam_expand_3way"));
-        CU_CHECK(cuModuleGetFunction(&fn_prune,      mod, "gpu_beam_prune_step"));
-        CU_CHECK(cuModuleGetFunction(&fn_finalize,   mod, "gpu_finalize_streams"));
-        CU_CHECK(cuModuleGetFunction(&fn_clear,      mod, "gpu_clear_touched_3way"));
+        CU_CHECK(cuModuleGetFunction(&fn_pour,         mod, "gpu_bayes_phase_pour"));
+        CU_CHECK(cuModuleGetFunction(&fn_qp_pour,      mod, "gpu_bayes_qpair_pour"));
+        CU_CHECK(cuModuleGetFunction(&fn_collect,      mod, "gpu_collect_active"));
+        CU_CHECK(cuModuleGetFunction(&fn_basin,        mod, "gpu_select_global_basin"));
+        CU_CHECK(cuModuleGetFunction(&fn_init_beams,   mod, "gpu_init_beams"));
+        CU_CHECK(cuModuleGetFunction(&fn_expand,       mod, "gpu_beam_expand_global"));
+        CU_CHECK(cuModuleGetFunction(&fn_prune,        mod, "gpu_beam_prune_global"));
+        CU_CHECK(cuModuleGetFunction(&fn_update_state, mod, "gpu_update_global_state"));
+        CU_CHECK(cuModuleGetFunction(&fn_finalize,     mod, "gpu_finalize_streams"));
+        CU_CHECK(cuModuleGetFunction(&fn_clear,        mod, "gpu_clear_touched_global"));
         CU_CHECK(cuEventCreate(&ev_s, 0));
         CU_CHECK(cuEventCreate(&ev_e, 0));
         return true;
@@ -156,12 +173,16 @@ public:
         freep(d_bi_off);  freep(d_bi_cnt);  freep(d_bi_invtot); freep(d_bi_edges);
         freep(d_a2a_off); freep(d_a2a_cnt); freep(d_a2a_invtot); freep(d_a2a_edges);
         freep(d_bos_edges);
-        freep(d_tri_ht); freep(d_tri_spans); freep(d_tri_edges);
+        freep(d_tri_ht);  freep(d_tri_spans);  freep(d_tri_edges);
+        freep(d_quad_ht); freep(d_quad_spans); freep(d_quad_edges);
+        freep(d_qp_ht);   freep(d_qp_spans);   freep(d_qp_edges);
         freep(d_log_aw_hits); freep(d_primary_pos);
-        freep(d_q_wids); freep(d_log_vp);
+        freep(d_q_wids); freep(d_qpairs); freep(d_log_vp);
         freep(d_acc_energy); freep(d_acc_early); freep(d_acc_mid); freep(d_acc_late);
         freep(d_acc_mask); freep(d_start_energy);
-        freep(d_kfield); freep(d_kf_early); freep(d_kf_mid); freep(d_kf_late); freep(d_concept_mask);
+        freep(d_kfield); freep(d_kf_early); freep(d_kf_mid); freep(d_kf_late);
+        freep(d_concept_mask); freep(d_wid_to_slot);
+        freep(d_gstate_a); freep(d_gstate_b); freep(d_qsat_a); freep(d_qsat_b); freep(d_beam_parent);
         freep(d_touched); freep(d_touched_cnt); freep(d_touched_starts); freep(d_tstart_cnt);
         freep(d_top_concepts); freep(d_top_cnt);
         freep(d_start_scores); freep(d_start_wids);
@@ -188,17 +209,18 @@ public:
             if (src && bytes > 0) CU_CHECK(cuMemcpyHtoD_v2(dst, src, bytes));
             vram_bytes += ab;
         };
-        auto alloc_zero = [&](CUdeviceptr& dst, size_t bytes) {
+        auto alloc_fill = [&](CUdeviceptr& dst, size_t bytes, uint32_t val) {
             size_t ab = std::max<size_t>(16u, (bytes + 3u) & ~size_t(3u));
             CU_CHECK(cuMemAlloc_v2(&dst, ab));
-            CU_CHECK(cuMemsetD32_v2(dst, 0u, ab / 4u));
+            CU_CHECK(cuMemsetD32_v2(dst, val, ab / 4u));
             vram_bytes += ab;
         };
+        auto alloc_zero = [&](CUdeviceptr& dst, size_t bytes) { alloc_fill(dst, bytes, 0u); };
 
         std::vector<uint32_t> off(num_words, 0u), cnt(num_words, 0u);
         std::vector<float> flt(num_words, 0.0f);
 
-        // 1. 3-Phase Sphere-4 Q->A CSR (16B GenPhaseTargetEdge)
+        // 1. 3-Phase Q->A CSR
         for (uint32_t w = 0; w < num_words; ++w) {
             off[w] = gs.q2a_idx[w].edge_off;
             cnt[w] = gs.q2a_idx[w].edge_cnt;
@@ -220,7 +242,7 @@ public:
         alloc_copy(d_q2s_invps, flt.data(), flt.size() * 4);
         alloc_copy(d_q2s_edges, gs.q2s_edges.data(), gs.q2s_edges.size() * sizeof(GenTargetEdge));
 
-        // 3. Sphere-3 Bigram CSR
+        // 3. Bigram CSR
         for (uint32_t w = 0; w < num_words; ++w) {
             off[w] = gs.bi_idx[w].edge_off;
             cnt[w] = gs.bi_idx[w].edge_cnt;
@@ -231,52 +253,66 @@ public:
         alloc_copy(d_bi_invtot, flt.data(), flt.size() * 4);
         alloc_copy(d_bi_edges,  gs.bi_edges.data(), gs.bi_edges.size() * sizeof(GenTargetEdge));
 
-        // 4. Directional Forward History Resonance CSR (sorted by target_wid for O(log 256) GPU bsearch!)
+        // 4. Directional Forward History Resonance CSR (feeds persistent S_t[28][256]!)
         std::fill(off.begin(), off.end(), 0u);
         std::fill(cnt.begin(), cnt.end(), 0u);
         std::fill(flt.begin(), flt.end(), 0.0f);
         for (uint32_t w = 0; w < std::min<size_t>(num_words, gs.a2a_idx.size()); ++w) {
             off[w] = gs.a2a_idx[w].edge_off;
             cnt[w] = gs.a2a_idx[w].edge_cnt;
-            // Exact Bayes log(N_qa / total_fwd_count) for forward PMI!
             flt[w] = gs.a2a_idx[w].total_count > 0 ? static_cast<float>(std::log(N_qa / static_cast<double>(gs.a2a_idx[w].total_count))) : 0.0f;
         }
         alloc_copy(d_a2a_off,    off.data(), off.size() * 4);
         alloc_copy(d_a2a_cnt,    cnt.data(), cnt.size() * 4);
         alloc_copy(d_a2a_invtot, flt.data(), flt.size() * 4);
-        if (!gs.a2a_edges.empty()) {
-            alloc_copy(d_a2a_edges, gs.a2a_edges.data(), gs.a2a_edges.size() * sizeof(GenTargetEdge));
-        } else {
-            alloc_zero(d_a2a_edges, 16);
-        }
+        if (!gs.a2a_edges.empty()) alloc_copy(d_a2a_edges, gs.a2a_edges.data(), gs.a2a_edges.size() * sizeof(GenTargetEdge));
+        else alloc_zero(d_a2a_edges, 16);
 
-        // <BOS> edges
         bos_cnt    = gs.bos_bi_span.edge_cnt;
         bos_invtot = gs.bos_bi_span.total_count > 0 ? static_cast<float>(1.0 / static_cast<double>(gs.bos_bi_span.total_count)) : 0.0f;
         if (bos_cnt > 0) alloc_copy(d_bos_edges, gs.bi_edges.data() + gs.bos_bi_span.edge_off, bos_cnt * sizeof(GenTargetEdge));
         else alloc_zero(d_bos_edges, 16);
 
-        // 5. Dynamically-sized GPU open-addressing trigram hash table
-        tri_hash_size = 1u << 20;
-        while (tri_hash_size < gs.tri_spans.size() * 2u) tri_hash_size <<= 1;
-        tri_hash_mask = tri_hash_size - 1u;
-        std::vector<GpuTriHashSlot> htab(tri_hash_size, {kTriEmptySent, 0u, 0u, 0u});
-        std::vector<GpuTriSpanRec>  tspans(gs.tri_spans.size());
-        uint32_t max_probe = 0;
-        for (uint32_t i = 0; i < gs.tri_spans.size(); ++i) {
-            const auto& ts = gs.tri_spans[i];
-            tspans[i] = {ts.edge_off, ts.edge_cnt, 1.0f / static_cast<float>(std::max<uint32_t>(1u, ts.total_count)), 0u};
-            uint32_t slot = tri_hash(ts.w1, ts.w2, tri_hash_mask);
-            uint32_t pr = 0;
-            while (htab[slot].w1 != kTriEmptySent) { slot = (slot + 1u) & tri_hash_mask; pr++; }
-            if (pr > max_probe) max_probe = pr;
-            htab[slot] = {ts.w1, ts.w2, i, 0u};
-        }
-        alloc_copy(d_tri_ht,    htab.data(),   htab.size()   * sizeof(GpuTriHashSlot));
-        alloc_copy(d_tri_spans, tspans.data(), tspans.size() * sizeof(GpuTriSpanRec));
-        alloc_copy(d_tri_edges, gs.tri_edges.data(), gs.tri_edges.size() * sizeof(GenTargetEdge));
+        // Helper to build a GPU open-addressing hash table for any (w1, w2) -> span table!
+        auto upload_hash_table = [&](const std::vector<GenTriKeySpan>& spans_in,
+                                     const std::vector<GenTargetEdge>& edges_in,
+                                     bool store_log_inv_qa,
+                                     CUdeviceptr& d_ht, CUdeviceptr& d_sp, CUdeviceptr& d_ed,
+                                     uint32_t& h_size, uint32_t& h_mask) -> uint32_t {
+            if (spans_in.empty() || edges_in.empty()) {
+                h_size = 0; h_mask = 0;
+                alloc_zero(d_ht, 16); alloc_zero(d_sp, 16); alloc_zero(d_ed, 16);
+                return 0u;
+            }
+            h_size = 1u << 16;
+            while (h_size < spans_in.size() * 2u) h_size <<= 1;
+            h_mask = h_size - 1u;
+            std::vector<GpuTriHashSlot> htab(h_size, {kTriEmptySent, 0u, 0u, 0u});
+            std::vector<GpuTriSpanRec>  sp(spans_in.size());
+            uint32_t max_pr = 0;
+            for (uint32_t i = 0; i < spans_in.size(); ++i) {
+                const auto& s = spans_in[i];
+                float inv = store_log_inv_qa
+                    ? static_cast<float>(std::log(N_qa / static_cast<double>(std::max<uint32_t>(1u, s.total_count))))
+                    : (1.0f / static_cast<float>(std::max<uint32_t>(1u, s.total_count)));
+                sp[i] = {s.edge_off, s.edge_cnt, inv, 0u};
+                uint32_t slot = pair_hash(s.w1, s.w2, h_mask);
+                uint32_t pr = 0;
+                while (htab[slot].w1 != kTriEmptySent) { slot = (slot + 1u) & h_mask; pr++; }
+                if (pr > max_pr) max_pr = pr;
+                htab[slot] = {s.w1, s.w2, i, 0u};
+            }
+            alloc_copy(d_ht, htab.data(), htab.size() * sizeof(GpuTriHashSlot));
+            alloc_copy(d_sp, sp.data(),   sp.size()   * sizeof(GpuTriSpanRec));
+            alloc_copy(d_ed, edges_in.data(), edges_in.size() * sizeof(GenTargetEdge));
+            return max_pr;
+        };
 
-        // 6. log_aw_hits + primary_pos
+        uint32_t tri_pr  = upload_hash_table(gs.tri_spans,  gs.tri_edges,  false, d_tri_ht,  d_tri_spans,  d_tri_edges,  tri_hash_size,  tri_hash_mask);
+        uint32_t quad_pr = upload_hash_table(gs.quad_spans, gs.quad_edges, false, d_quad_ht, d_quad_spans, d_quad_edges, quad_hash_size, quad_hash_mask);
+        uint32_t qp_pr   = upload_hash_table(gs.qp2a_spans, gs.qp2a_edges, true,  d_qp_ht,   d_qp_spans,   d_qp_edges,   qp_hash_size,   qp_hash_mask);
+
+        // log_aw_hits + primary_pos
         std::vector<float> law(num_words, -1.0f);
         for (uint32_t w = 0; w < num_words; ++w) if (gs.aw_hits[w] > 0) law[w] = gs.log_aw_hits[w];
         alloc_copy(d_log_aw_hits, law.data(), law.size() * 4);
@@ -285,8 +321,9 @@ public:
         for (uint32_t w = 0; w < std::min(num_words, lex.num_words); ++w) ppos[w] = lex.primary_pos[w];
         alloc_copy(d_primary_pos, ppos.data(), ppos.size());
 
-        // 7. Per-query GPU scratch buffers (3-Phase + Beams)
+        // Per-query Global Comprehension scratch buffers
         alloc_zero(d_q_wids, 32 * 4);
+        alloc_zero(d_qpairs, 64 * sizeof(GpuQPairReq));
         alloc_zero(d_log_vp, 12 * 4);
         alloc_zero(d_acc_energy,   static_cast<size_t>(num_words) * 4);
         alloc_zero(d_acc_early,    static_cast<size_t>(num_words) * 4);
@@ -299,12 +336,20 @@ public:
         alloc_zero(d_kf_mid,       static_cast<size_t>(num_words) * 4);
         alloc_zero(d_kf_late,      static_cast<size_t>(num_words) * 4);
         alloc_zero(d_concept_mask, static_cast<size_t>(num_words) * 4);
+        alloc_fill(d_wid_to_slot,  static_cast<size_t>(num_words) * 4, 0xFFFFFFFFu);
+
+        // Persistent Global State S_t[28][256] (28 KB each!) & Q_sat[28][24] (2.6 KB each!)
+        alloc_zero(d_gstate_a,    28 * kBasinSize * 4);
+        alloc_zero(d_gstate_b,    28 * kBasinSize * 4);
+        alloc_zero(d_qsat_a,      28 * 24 * 4);
+        alloc_zero(d_qsat_b,      28 * 24 * 4);
+        alloc_zero(d_beam_parent, 28 * 4);
 
         alloc_zero(d_touched,        static_cast<size_t>(kMaxTouched) * sizeof(GpuConceptRec));
         alloc_zero(d_touched_cnt,    4);
         alloc_zero(d_touched_starts, static_cast<size_t>(kMaxTouched) * 4);
         alloc_zero(d_tstart_cnt,     4);
-        alloc_zero(d_top_concepts,   kTopConcepts * sizeof(GpuConceptRec));
+        alloc_zero(d_top_concepts,   kBasinSize * sizeof(GpuConceptRec));
         alloc_zero(d_top_cnt,        4);
         alloc_zero(d_start_scores,   static_cast<size_t>(bos_cnt + 32) * 4);
         alloc_zero(d_start_wids,     static_cast<size_t>(bos_cnt + 32) * 4);
@@ -319,13 +364,13 @@ public:
         alloc_zero(d_top_stream_cnt, 4);
 
         ready = true;
-        std::cout << "[GPU-GEN v2] Uploaded 3-Way Feedback Loop Sponge to VRAM ("
+        std::cout << "[GPU-GEN v3] Uploaded Global Comprehension Sponge to VRAM ("
                   << (static_cast<double>(vram_bytes) / (1024.0 * 1024.0))
-                  << " MB, a2a_fwd=" << gs.a2a_edges.size() << ", tri_max_probe=" << max_probe << ")\n";
+                  << " MB | probes tri=" << tri_pr << ", quad=" << quad_pr << ", qpair=" << qp_pr << ")\n";
         return true;
     }
 
-    // 100% ON-GPU 3-WAY CONTINUOUS GEOMETRIC FEEDBACK LOOP SYNTHESIS!
+    // 100% ON-GPU GLOBAL COMPREHENSION SYNTHESIS!
     template <typename LexT>
     GenWaveResult generate_gpu(const GenerativeSponge& gs, const LexT& lex,
                                const std::string& q_text, int max_gen_words = 88) {
@@ -361,6 +406,7 @@ public:
         res.pos_valve_label = vbuf;
 
         std::unordered_set<uint32_t> seen_q;
+        uint32_t base_w = lex.base_word_count ? lex.base_word_count : num_words;
         for (const auto& et : res.enc_tokens) {
             if (!seen_q.insert(et.word_id).second) continue;
             if (et.word_id < num_words && gs.q2a_idx[et.word_id].edge_cnt > 0 && res.q_active_wids.size() < 24) {
@@ -371,6 +417,19 @@ public:
         uint32_t K = static_cast<uint32_t>(res.q_active_wids.size());
         if (K == 0) return res;
 
+        // Build all compound content-word pairs (q_i, q_j) for Joint Question Shape pour!
+        std::vector<GpuQPairReq> h_qpairs;
+        for (uint32_t i = 0; i < K && h_qpairs.size() < 64; ++i) {
+            if (res.q_active_wids[i] >= base_w) continue;
+            for (uint32_t j = i + 1; j < K && h_qpairs.size() < 64; ++j) {
+                if (res.q_active_wids[j] >= base_w) continue;
+                uint32_t w1 = std::min(res.q_active_wids[i], res.q_active_wids[j]);
+                uint32_t w2 = std::max(res.q_active_wids[i], res.q_active_wids[j]);
+                uint32_t bmask = (1u << std::min(i, 31u)) | (1u << std::min(j, 31u));
+                h_qpairs.push_back({w1, w2, bmask, 0u});
+            }
+        }
+
         CU_CHECK(cuEventRecord(ev_s, nullptr));
 
         CU_CHECK(cuMemcpyHtoD_v2(d_q_wids, res.q_active_wids.data(), K * sizeof(uint32_t)));
@@ -378,8 +437,10 @@ public:
         CU_CHECK(cuMemsetD32_v2(d_touched_cnt, 0u, 1));
         CU_CHECK(cuMemsetD32_v2(d_tstart_cnt,  0u, 1));
         CU_CHECK(cuMemsetD32_v2(d_fin_cnt,     0u, 1));
+        CU_CHECK(cuMemsetD32_v2(d_gstate_a,    0u, 28 * kBasinSize));
+        CU_CHECK(cuMemsetD32_v2(d_qsat_a,      0u, 28 * 24));
 
-        // 1. 3-Phase Sphere-4 Bayes Concept Pour on GPU!
+        // 1. 3-Phase Q->A Bayes Pour on GPU!
         uint32_t nw = num_words;
         void* a_pour[] = {&d_q_wids, &K, &nw, &d_q2a_off, &d_q2a_cnt, &d_q2a_invpq, &d_q2a_ph_edges,
                           &d_q2s_off, &d_q2s_cnt, &d_q2s_invps, &d_q2s_edges,
@@ -387,20 +448,30 @@ public:
                           &d_acc_mask, &d_start_energy};
         CU_CHECK(cuLaunchKernel(fn_pour, K, 1, 1, 256, 1, 1, 0, nullptr, a_pour, nullptr));
 
-        // 2. Collect Active Touched Words on GPU!
+        // 2. Joint Compound Question-Pair Pour on GPU ((paper, airplane) != paper + airplane)!
         float log_N = static_cast<float>(std::log(static_cast<double>(std::max<uint32_t>(1u, qa_count))));
+        if (!h_qpairs.empty() && qp_hash_mask > 0) {
+            uint32_t np = static_cast<uint32_t>(h_qpairs.size());
+            uint32_t qpmask = qp_hash_mask;
+            CU_CHECK(cuMemcpyHtoD_v2(d_qpairs, h_qpairs.data(), np * sizeof(GpuQPairReq)));
+            void* a_qp[] = {&d_qpairs, &np, &nw, &log_N, &d_qp_ht, &qpmask, &d_qp_spans, &d_qp_edges,
+                            &d_log_aw_hits, &d_acc_energy, &d_acc_early, &d_acc_mid, &d_acc_late, &d_acc_mask};
+            CU_CHECK(cuLaunchKernel(fn_qp_pour, np, 1, 1, 256, 1, 1, 0, nullptr, a_qp, nullptr));
+        }
+
+        // 3. Collect Active Touched Words
         uint32_t max_t = kMaxTouched;
         void* a_coll[] = {&nw, &log_N, &d_log_aw_hits, &d_acc_energy, &d_acc_mask, &d_start_energy,
                           &d_touched, &d_touched_cnt, &max_t, &d_touched_starts, &d_tstart_cnt};
         CU_CHECK(cuLaunchKernel(fn_collect, (nw + 255u) / 256u, 1, 1, 256, 1, 1, 0, nullptr, a_coll, nullptr));
 
-        // 3. Exact Top-96 Multi-Drop Weighted 3-Phase Knowledge Fields in VRAM!
-        void* a_top96[] = {&d_touched, &d_touched_cnt, &max_t, &d_top_concepts, &d_top_cnt,
+        // 4. Strict Multi-Drop Intersection Basin (Top-256) + O(1) d_wid_to_slot map!
+        void* a_basin[] = {&d_touched, &d_touched_cnt, &max_t, &d_top_concepts, &d_top_cnt,
                            &d_acc_energy, &d_acc_early, &d_acc_mid, &d_acc_late,
-                           &d_kfield, &d_kf_early, &d_kf_mid, &d_kf_late, &d_concept_mask};
-        CU_CHECK(cuLaunchKernel(fn_top96, 1, 1, 1, 256, 1, 1, 0, nullptr, a_top96, nullptr));
+                           &d_kfield, &d_kf_early, &d_kf_mid, &d_kf_late, &d_concept_mask, &d_wid_to_slot};
+        CU_CHECK(cuLaunchKernel(fn_basin, 1, 1, 1, 256, 1, 1, 0, nullptr, a_basin, nullptr));
 
-        // 4. Parallel <BOS> + Concept Seed Beam Init on GPU!
+        // 5. Parallel <BOS> + Concept Seed Beam Init
         uint32_t bcnt = bos_cnt;
         float binv = bos_invtot;
         void* a_init[] = {&d_bos_edges, &bcnt, &binv, &nw, &d_top_concepts, &d_top_cnt,
@@ -408,46 +479,54 @@ public:
                           &d_beams_a, &d_nbeams_a, &d_start_scores, &d_start_wids};
         CU_CHECK(cuLaunchKernel(fn_init_beams, 1, 1, 1, 256, 1, 1, 0, nullptr, a_init, nullptr));
 
-        // 5. 3-Way Continuous Feedback Loop Walk (Q-Anchor x Phase Trajectory + Forward History Resonance!)
+        // 6. Global Comprehension Walk (Persistent S_t[28][256] + Q_rem[28][24] + 4-Gram/Tri/Bi!)
         CUdeviceptr cur_b = d_beams_a, nxt_b = d_beams_b;
         CUdeviceptr cur_n = d_nbeams_a, nxt_n = d_nbeams_b;
-        uint32_t hmask = tri_hash_mask, max_fin = kMaxFinished;
-        uint32_t base_w = lex.base_word_count ? lex.base_word_count : nw;
+        CUdeviceptr cur_gs = d_gstate_a, nxt_gs = d_gstate_b;
+        CUdeviceptr cur_qs = d_qsat_a,   nxt_qs = d_qsat_b;
+        uint32_t hmask = tri_hash_mask, qhmask = quad_hash_mask, max_fin = kMaxFinished;
         int steps = std::min(120, max_gen_words);
         for (int step = 1; step < steps; ++step) {
-            // Smooth 3-Phase trajectory weights (Early -> Mid -> Late) summing to 3.0!
             float u = static_cast<float>(step) / static_cast<float>(std::max(1, steps - 1));
             float w_e = std::max(0.25f, 2.2f * std::max(0.0f, 1.0f - 2.0f * u));
             float w_m = std::max(0.35f, 2.2f * (1.0f - std::abs(2.0f * u - 1.0f)));
             float w_l = std::max(0.25f, 2.2f * std::max(0.0f, 2.0f * u - 1.0f));
             float wsum = w_e + w_m + w_l;
-            w_e = 3.0f * w_e / wsum;
-            w_m = 3.0f * w_m / wsum;
-            w_l = 3.0f * w_l / wsum;
+            w_e = 3.0f * w_e / wsum; w_m = 3.0f * w_m / wsum; w_l = 3.0f * w_l / wsum;
 
-            void* a_exp[] = {&cur_b, &cur_n, &nw, &base_w, &w_e, &w_m, &w_l,
+            void* a_exp[] = {&cur_b, &cur_n, &nw, &K, &w_e, &w_m, &w_l,
                              &d_bi_off, &d_bi_cnt, &d_bi_invtot, &d_bi_edges,
                              &d_tri_ht, &hmask, &d_tri_spans, &d_tri_edges,
-                             &d_a2a_off, &d_a2a_cnt, &d_a2a_invtot, &d_a2a_edges, &d_log_aw_hits,
+                             &d_quad_ht, &qhmask, &d_quad_spans, &d_quad_edges,
+                             &d_wid_to_slot, &cur_gs, &cur_qs,
                              &d_kf_early, &d_kf_mid, &d_kf_late, &d_concept_mask,
                              &d_step_cands, &d_finished, &d_fin_cnt, &max_fin};
             CU_CHECK(cuLaunchKernel(fn_expand, 28, 1, 1, 128, 1, 1, 0, nullptr, a_exp, nullptr));
 
-            void* a_prn[] = {&cur_b, &cur_n, &d_step_cands, &nxt_b, &nxt_n};
+            void* a_prn[] = {&cur_b, &cur_n, &d_step_cands, &nxt_b, &nxt_n, &d_beam_parent};
             CU_CHECK(cuLaunchKernel(fn_prune, 1, 1, 1, 256, 1, 1, 0, nullptr, a_prn, nullptr));
+
+            // Incrementally fold w_t into Persistent Global State S_{t+1}[28][256] & Q_sat[28][24]!
+            void* a_upd[] = {&nxt_b, &nxt_n, &d_beam_parent, &base_w, &nw,
+                             &cur_gs, &nxt_gs, &cur_qs, &nxt_qs,
+                             &d_a2a_off, &d_a2a_cnt, &d_a2a_invtot, &d_a2a_edges,
+                             &d_log_aw_hits, &d_wid_to_slot, &d_concept_mask};
+            CU_CHECK(cuLaunchKernel(fn_update_state, 28, 1, 1, 256, 1, 1, 0, nullptr, a_upd, nullptr));
 
             std::swap(cur_b, nxt_b);
             std::swap(cur_n, nxt_n);
+            std::swap(cur_gs, nxt_gs);
+            std::swap(cur_qs, nxt_qs);
         }
 
-        // 6. Finalize Top-32 Streams on GPU!
+        // 7. Finalize Top-32 Streams
         void* a_fin[] = {&cur_b, &cur_n, &d_finished, &d_fin_cnt, &max_fin, &d_top_streams, &d_top_stream_cnt};
         CU_CHECK(cuLaunchKernel(fn_finalize, 1, 1, 1, 256, 1, 1, 0, nullptr, a_fin, nullptr));
 
-        // 7. Reset ONLY touched VRAM words on GPU!
+        // 8. Reset ONLY touched VRAM slots (including d_wid_to_slot -> 0xFFFFFFFF)!
         void* a_clr[] = {&d_touched, &d_touched_cnt, &d_touched_starts, &d_tstart_cnt, &max_t,
                          &d_acc_energy, &d_acc_early, &d_acc_mid, &d_acc_late, &d_acc_mask,
-                         &d_kfield, &d_kf_early, &d_kf_mid, &d_kf_late, &d_concept_mask, &d_start_energy};
+                         &d_kfield, &d_kf_early, &d_kf_mid, &d_kf_late, &d_concept_mask, &d_wid_to_slot, &d_start_energy};
         CU_CHECK(cuLaunchKernel(fn_clear, (kMaxTouched + 255u) / 256u, 1, 1, 256, 1, 1, 0, nullptr, a_clr, nullptr));
 
         CU_CHECK(cuEventRecord(ev_e, nullptr));
@@ -455,17 +534,17 @@ public:
         CU_CHECK(cuEventElapsedTime(&last_gpu_ms, ev_s, ev_e));
 
         uint32_t h_top_c_cnt = 0, h_top_s_cnt = 0;
-        GpuConceptRec h_concepts[kTopConcepts];
+        GpuConceptRec h_concepts[kBasinSize];
         GpuBeamRec    h_streams[32];
         CU_CHECK(cuMemcpyDtoH_v2(&h_top_c_cnt, d_top_cnt, sizeof(uint32_t)));
         CU_CHECK(cuMemcpyDtoH_v2(&h_top_s_cnt, d_top_stream_cnt, sizeof(uint32_t)));
-        if (h_top_c_cnt > kTopConcepts) h_top_c_cnt = kTopConcepts;
+        if (h_top_c_cnt > kBasinSize) h_top_c_cnt = kBasinSize;
         if (h_top_s_cnt > 32) h_top_s_cnt = 32;
         if (h_top_c_cnt > 0) CU_CHECK(cuMemcpyDtoH_v2(h_concepts, d_top_concepts, h_top_c_cnt * sizeof(GpuConceptRec)));
         if (h_top_s_cnt > 0) CU_CHECK(cuMemcpyDtoH_v2(h_streams,  d_top_streams,  h_top_s_cnt * sizeof(GpuBeamRec)));
 
-        res.top_concepts.reserve(h_top_c_cnt);
-        for (uint32_t i = 0; i < h_top_c_cnt; ++i) {
+        res.top_concepts.reserve(std::min<uint32_t>(48u, h_top_c_cnt));
+        for (uint32_t i = 0; i < std::min<uint32_t>(48u, h_top_c_cnt); ++i) {
             res.top_concepts.push_back({h_concepts[i].wid, h_concepts[i].energy, h_concepts[i].drops, h_concepts[i].mask});
         }
 

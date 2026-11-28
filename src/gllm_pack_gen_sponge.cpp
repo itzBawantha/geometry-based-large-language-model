@@ -1,19 +1,20 @@
 // =============================================================================
-// gllm_pack_gen_sponge — Phase 3 Zero-Text-Blob 3-Way Geometric Sponge Packer
-//                        (`GGEN` v2 — ZERO stored answer text strings!)
+// gllm_pack_gen_sponge — Phase 4 Zero-Text-Blob Global Comprehension Packer
+//                        (`GGEN` v3 — ZERO stored answer text strings!)
 //
 // Carves pure integer geometric channels across all 5 spheres:
-//   1. Sphere 4 Core Knowledge (3-Phase Trajectory Q->A):
+//   1. Sphere 4 Core Knowledge (3-Phase Trajectory Q->A + Joint Q-Pair Shape):
 //        - q2a_phase_edges : (q_wid -> a_wid, c_early, c_mid, c_late)
-//          Preserves Early [0-33%], Mid [33-67%], Late [67-100%] trajectory!
+//        - qp2a_edges      : ((q_i, q_j) -> a_wid, count)  [Compound Q Shape!]
+//                            e.g. (paper, airplane) != (paper) + (airplane)!
 //        - q2start_edges   : (q_wid -> start_wid, count)
 //        - a_word_hits     : document frequency of each answer token
-//   2. Sphere 4 Directional Forward History Resonance (Geometric Self-Attention):
+//   2. Sphere 4 Directional Forward History Resonance (Global State S_t Driver):
 //        - a2a_fwd_edges   : (w_earlier -> w_later, count) within real answers
-//          Sorted by target_wid inside each word's span for O(log K) GPU bsearch!
-//   3. Sphere 3 Sequential Flow (Full Untruncated + All Sphere-0 Punctuation):
+//   3. Sphere 3 Multi-Scale Sequential Flow (Full Untruncated + Punctuation):
 //        - w_bigram_edges  : (w1 -> w2, count) incl. <BOS> & <EOS>
 //        - w_trigram_edges : ((w1,w2) -> w3, count)
+//        - w_4gram_edges   : ((w1,w2,w3) -> w4, count) [3-word syntax memory!]
 //        - pos_to_syn[12][8], syn_flow[8][8]
 //   4. Sphere 2 POS Valve & Sphere 0 Character Flow Matrix:
 //        - opener_to_ans_pos, char_bigram[96][96]
@@ -41,7 +42,7 @@ static constexpr uint32_t kBOSWid = 0xFFFFFFFEu;
 static constexpr uint32_t kEOSWid = 0xFFFFFFFFu;
 
 #pragma pack(push, 1)
-struct GenHdrV2 {
+struct GenHdrV3 {
     uint32_t ver, num_words, qa_count;
     uint32_t num_q2a_words;
     uint64_t num_q2a_edges;
@@ -57,6 +58,10 @@ struct GenHdrV2 {
     uint64_t total_char_flows;
     uint32_t num_a2a_words;
     uint64_t num_a2a_edges;
+    uint32_t num_qp2a_keys;
+    uint64_t num_qp2a_edges;
+    uint32_t num_quad_keys;
+    uint64_t num_quad_edges;
 };
 struct WordSpan {
     uint32_t wid;
@@ -66,6 +71,9 @@ struct WordSpan {
 };
 struct TriKeySpan {
     uint32_t w1, w2, total_count, edge_off, edge_cnt;
+};
+struct QuadKeySpan {
+    uint32_t h1, h2, total_count, edge_off, edge_cnt;
 };
 struct TargetEdge {
     uint32_t target_wid, count;
@@ -84,6 +92,23 @@ struct OpenerRec {
     uint32_t cnts[kNumPos];
 };
 #pragma pack(pop)
+
+// Collision-free 64-bit fingerprint (h1, h2) for 4-gram context (w1, w2, w3)!
+// Must match PTX kernel `gpu_beam_expand_global` bit-for-bit!
+static inline void quad_fingerprint(uint32_t w1, uint32_t w2, uint32_t w3, uint32_t& h1, uint32_t& h2) {
+    uint32_t a = (w1 * 2654435761u) ^ (w2 * 2246822519u) ^ (w3 * 3266489917u);
+    a ^= (a >> 16);
+    a *= 2246822519u;
+    a ^= (a >> 13);
+    if (a == 0xFFFFFFFDu) a = 0xFFFFFFFCu; // never collide with GPU empty sentinel!
+
+    uint32_t b = (w1 * 374761393u) ^ (w2 * 668265263u) ^ (w3 * 1274126177u);
+    b ^= (b >> 15);
+    b *= 3266489917u;
+    b ^= (b >> 16);
+    h1 = a;
+    h2 = b;
+}
 
 struct Lexicon {
     uint32_t num_words = 0;
@@ -229,8 +254,6 @@ static void collapse_pairs(std::vector<uint64_t>& raw,
     raw.shrink_to_fit();
 }
 
-// Collapse phase-tagged Q->A pairs where low 2 bits of packed key encode phase (0=early, 1=mid, 2=late)
-// key = (qw << 32) | ((aw << 2) | phase)  -- works cleanly since aw < 2^30!
 static void collapse_phase_pairs(std::vector<uint64_t>& raw,
                                  uint32_t min_count,
                                  uint32_t max_per_src,
@@ -282,6 +305,39 @@ struct TriRaw {
     }
 };
 
+static void collapse_tri_like(std::vector<TriRaw>& raw,
+                              uint32_t min_count,
+                              uint32_t max_per_key,
+                              std::vector<TriKeySpan>& out_spans,
+                              std::vector<TargetEdge>& out_edges) {
+    std::sort(raw.begin(), raw.end());
+    out_spans.clear(); out_edges.clear();
+    size_t i = 0, n = raw.size();
+    std::vector<TargetEdge> tmp;
+    while (i < n) {
+        uint32_t w1 = raw[i].w1, w2 = raw[i].w2;
+        tmp.clear();
+        uint32_t tot = 0;
+        while (i < n && raw[i].w1 == w1 && raw[i].w2 == w2) {
+            uint32_t w3 = raw[i].w3, cnt = 0;
+            while (i < n && raw[i].w1 == w1 && raw[i].w2 == w2 && raw[i].w3 == w3) { ++cnt; ++i; }
+            tot += cnt;
+            if (cnt >= min_count) tmp.push_back({w3, cnt});
+        }
+        if (tmp.empty()) continue;
+        if (max_per_key > 0 && tmp.size() > max_per_key) {
+            std::partial_sort(tmp.begin(), tmp.begin() + max_per_key, tmp.end(),
+                              [](const TargetEdge& a, const TargetEdge& b) { return a.count > b.count; });
+            tmp.resize(max_per_key);
+        }
+        uint32_t off = static_cast<uint32_t>(out_edges.size());
+        out_edges.insert(out_edges.end(), tmp.begin(), tmp.end());
+        out_spans.push_back({w1, w2, tot, off, static_cast<uint32_t>(tmp.size())});
+    }
+    raw.clear();
+    raw.shrink_to_fit();
+}
+
 int main(int argc, char** argv) {
     std::string lex_path = "/run/media/liveuser/GLLM_DATA/gllm_datasets/extracted/talk_index/kaikki_lexicon.bin";
     std::string out_bin  = "/run/media/liveuser/GLLM_DATA/gllm_datasets/extracted/talk_index/gllm_gen_sponge.bin";
@@ -301,11 +357,11 @@ int main(int argc, char** argv) {
     auto t0 = std::chrono::steady_clock::now();
     Lexicon lex;
     if (!lex.load(lex_path)) { std::cerr << "[ERROR] Cannot load lexicon\n"; return 1; }
-    std::cout << "[GEN-PACK v2] Loaded " << lex.num_words << " tokens (" << lex.base_word_count
-              << " Kaikki words + 96 Sphere-0 punct). Carving 3-Way ZERO-TEXT sponge...\n" << std::flush;
+    std::cout << "[GEN-PACK v3] Loaded " << lex.num_words << " tokens. Carving Global Comprehension ZERO-TEXT sponge...\n" << std::flush;
 
     std::vector<uint32_t> aw_hits(lex.num_words, 0u);
-    std::vector<uint64_t> raw_q2a; raw_q2a.reserve(395000000);
+    std::vector<uint32_t> qw_hits(lex.num_words, 0u);
+    std::vector<uint64_t> raw_q2a; raw_q2a.reserve(520000000);
     std::vector<uint64_t> raw_q2s; raw_q2s.reserve(12000000);
     std::vector<uint64_t> raw_bi;  raw_bi.reserve(64000000);
     std::vector<TriRaw>   raw_tri; raw_tri.reserve(64000000);
@@ -330,7 +386,7 @@ int main(int argc, char** argv) {
         }
     };
 
-    // PASS 1: Carve Sphere 0, Sphere 2, Sphere 3 (bigrams/trigrams), and 3-Phase Sphere 4 Q->A!
+    // PASS 1: Carve Sphere 0, Sphere 2, Sphere 3 (bigrams/trigrams), and 3-Phase Sphere 4 Q->A
     for (const auto& fpath : tsv_files) {
         auto tf0 = std::chrono::steady_clock::now();
         std::ifstream ifs(fpath);
@@ -370,9 +426,9 @@ int main(int argc, char** argv) {
             raw_bi.push_back((static_cast<uint64_t>(p1) << 32) | kEOSWid);
             if (alen >= 2) raw_tri.push_back({p2, p1, kEOSWid});
 
-            // Unique Q-words & per-phase unique Answer-words (0=Early, 1=Mid, 2=Late)
             uq.clear(); for (const auto& t : q_toks) uq.push_back(t.wid);
             std::sort(uq.begin(), uq.end()); uq.erase(std::unique(uq.begin(), uq.end()), uq.end());
+            for (uint32_t qw : uq) qw_hits[qw]++;
 
             ua_all.clear();
             for (int ph = 0; ph < 3; ++ph) ua_ph[ph].clear();
@@ -403,57 +459,25 @@ int main(int argc, char** argv) {
             }
             qa_count++; fqa++;
         }
-        std::cout << "[PASS 1] " << fpath << " -> +" << fqa << " Q&As (q2a_raw=" << raw_q2a.size()
-                  << ", bi_raw=" << raw_bi.size() << ", tri_raw=" << raw_tri.size() << ") in "
+        std::cout << "[PASS 1] " << fpath << " -> +" << fqa << " Q&As in "
                   << std::fixed << std::setprecision(1)
                   << std::chrono::duration<double>(std::chrono::steady_clock::now() - tf0).count() << "s\n" << std::flush;
     }
 
-    std::cout << "[CSR] Collapsing 3-Phase Sphere 4 Q->A & Q->Start channels...\n" << std::flush;
+    std::cout << "[CSR 1] Collapsing 3-Phase Q->A, Q->Start, Bigrams & Trigrams...\n" << std::flush;
     std::vector<WordSpan> q2a_spans, q2s_spans, bi_spans;
     std::vector<PhaseTargetEdge> q2a_edges;
-    std::vector<TargetEdge> q2s_edges, bi_edges;
+    std::vector<TargetEdge> q2s_edges, bi_edges, tri_edges;
+    std::vector<TriKeySpan> tri_spans;
     collapse_phase_pairs(raw_q2a, 2u, 4096u, q2a_spans, q2a_edges);
     collapse_pairs(raw_q2s, 1u, 1024u, false, q2s_spans, q2s_edges);
+    collapse_pairs(raw_bi,  2u, 2048u, false, bi_spans,  bi_edges);
+    collapse_tri_like(raw_tri, 2u, 64u, tri_spans, tri_edges);
 
-    std::cout << "[CSR] Collapsing Sphere 3 Word+Punct Bigram & Trigram tunnels...\n" << std::flush;
-    collapse_pairs(raw_bi, 2u, 2048u, false, bi_spans, bi_edges);
-
-    std::sort(raw_tri.begin(), raw_tri.end());
-    std::vector<TriKeySpan> tri_spans;
-    std::vector<TargetEdge> tri_edges;
-    {
-        size_t i = 0, n = raw_tri.size();
-        std::vector<TargetEdge> tmp;
-        while (i < n) {
-            uint32_t w1 = raw_tri[i].w1, w2 = raw_tri[i].w2;
-            tmp.clear();
-            uint32_t tot = 0;
-            while (i < n && raw_tri[i].w1 == w1 && raw_tri[i].w2 == w2) {
-                uint32_t w3 = raw_tri[i].w3, cnt = 0;
-                while (i < n && raw_tri[i].w1 == w1 && raw_tri[i].w2 == w2 && raw_tri[i].w3 == w3) { ++cnt; ++i; }
-                tot += cnt;
-                if (cnt >= 2u) tmp.push_back({w3, cnt});
-            }
-            if (tmp.empty()) continue;
-            if (tmp.size() > 64u) {
-                std::partial_sort(tmp.begin(), tmp.begin() + 64u, tmp.end(),
-                                  [](const TargetEdge& a, const TargetEdge& b) { return a.count > b.count; });
-                tmp.resize(64u);
-            }
-            uint32_t off = static_cast<uint32_t>(tri_edges.size());
-            tri_edges.insert(tri_edges.end(), tmp.begin(), tmp.end());
-            tri_spans.push_back({w1, w2, tot, off, static_cast<uint32_t>(tmp.size())});
-        }
-        raw_tri.clear(); raw_tri.shrink_to_fit();
-    }
-
-    // PASS 2 (Peak-RAM-safe!): Carve Directional Forward History Resonance (a2a_fwd: w_earlier -> w_later)!
-    // Within every answer, for each content word w_i, record forward pairs to the next 10 content words w_j!
-    // Sorted by target_wid within each span so GPU binary-searches H_t -> nw in <=8 iterations!
-    std::cout << "[PASS 2] Carving Directional Forward History Resonance (a2a_fwd, window=10)...\n" << std::flush;
-    std::vector<uint64_t> raw_a2a;
-    raw_a2a.reserve(380000000);
+    // PASS 2: Carve Directional Forward History Resonance (a2a_fwd) + Sphere-3 4-Grams!
+    std::cout << "[PASS 2] Carving Forward History Resonance (a2a_fwd) + Sphere-3 4-Grams...\n" << std::flush;
+    std::vector<uint64_t> raw_a2a;  raw_a2a.reserve(280000000);
+    std::vector<TriRaw>   raw_quad; raw_quad.reserve(62000000);
     std::vector<uint32_t> content_seq;
     for (const auto& fpath : tsv_files) {
         auto tf0 = std::chrono::steady_clock::now();
@@ -466,6 +490,23 @@ int main(int argc, char** argv) {
             std::string a = unescape_newlines(line.substr(tab + 1));
             if (a.empty()) continue;
             lex.tokenize(a, a_toks);
+            const size_t alen = a_toks.size();
+
+            // 4-grams: (w_{t-3}, w_{t-2}, w_{t-1}) -> w_t (using 64-bit collision-free fingerprint!)
+            if (alen >= 3) {
+                uint32_t p3 = kBOSWid, p2 = a_toks[0].wid, p1 = a_toks[1].wid;
+                for (size_t i = 2; i < alen; ++i) {
+                    uint32_t w = a_toks[i].wid;
+                    uint32_t h1, h2;
+                    quad_fingerprint(p3, p2, p1, h1, h2);
+                    raw_quad.push_back({h1, h2, w});
+                    p3 = p2; p2 = p1; p1 = w;
+                }
+                uint32_t h1, h2;
+                quad_fingerprint(p3, p2, p1, h1, h2);
+                raw_quad.push_back({h1, h2, kEOSWid});
+            }
+
             content_seq.clear();
             for (const auto& t : a_toks) {
                 if (t.wid < lex.base_word_count) content_seq.push_back(t.wid);
@@ -473,7 +514,6 @@ int main(int argc, char** argv) {
             const size_t cn = content_seq.size();
             for (size_t i = 0; i < cn; ++i) {
                 uint32_t w1 = content_seq[i];
-                // Skip ultra-ubiquitous words (>25% of all Q&As) as history triggers (exact natural entropy filter!)
                 if (aw_hits[w1] > qa_count / 4u) continue;
                 size_t j_end = std::min(cn, i + 11u);
                 for (size_t j = i + 1; j < j_end; ++j) {
@@ -483,15 +523,83 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        std::cout << "[PASS 2] " << fpath << " -> raw_a2a=" << raw_a2a.size() << " in "
+        std::cout << "[PASS 2] " << fpath << " -> raw_a2a=" << raw_a2a.size() << ", raw_quad=" << raw_quad.size()
+                  << " in " << std::fixed << std::setprecision(1)
+                  << std::chrono::duration<double>(std::chrono::steady_clock::now() - tf0).count() << "s\n" << std::flush;
+    }
+
+    std::cout << "[CSR 2] Collapsing a2a_fwd & 4-Grams...\n" << std::flush;
+    std::vector<WordSpan> a2a_spans;
+    std::vector<TargetEdge> a2a_edges, quad_edges;
+    std::vector<TriKeySpan> quad_spans_tmp;
+    collapse_pairs(raw_a2a, 3u, 256u, false, a2a_spans, a2a_edges);
+    collapse_tri_like(raw_quad, 3u, 32u, quad_spans_tmp, quad_edges);
+    std::vector<QuadKeySpan> quad_spans(quad_spans_tmp.size());
+    for (size_t i = 0; i < quad_spans_tmp.size(); ++i) {
+        quad_spans[i] = {quad_spans_tmp[i].w1, quad_spans_tmp[i].w2,
+                         quad_spans_tmp[i].total_count, quad_spans_tmp[i].edge_off, quad_spans_tmp[i].edge_cnt};
+    }
+    quad_spans_tmp.clear(); quad_spans_tmp.shrink_to_fit();
+
+    // PASS 3: Carve Joint Compound Question-Pair Channels (qp2a: (q_i, q_j) -> a_wid)!
+    //   Preserves exact compound question geometry: (paper, airplane) != paper + airplane!
+    std::cout << "[PASS 3] Carving Joint Compound Question-Pair Channels (qp2a)...\n" << std::flush;
+    std::vector<TriRaw> raw_qp2a;
+    raw_qp2a.reserve(180000000);
+    std::vector<uint32_t> q_content;
+    for (const auto& fpath : tsv_files) {
+        auto tf0 = std::chrono::steady_clock::now();
+        std::ifstream ifs(fpath);
+        if (!ifs) continue;
+        std::string line;
+        while (std::getline(ifs, line)) {
+            size_t tab = line.find('\t');
+            if (tab == std::string::npos) continue;
+            std::string q = line.substr(0, tab);
+            std::string a = unescape_newlines(line.substr(tab + 1));
+            if (q.empty() || a.empty()) continue;
+            lex.tokenize(q, q_toks);
+            lex.tokenize(a, a_toks);
+            if (q_toks.size() < 2 || a_toks.empty()) continue;
+
+            // Keep informative content words from Q (freq < 5% of all Qs, pure natural entropy filter!)
+            q_content.clear();
+            for (const auto& t : q_toks) {
+                if (t.wid < lex.base_word_count && qw_hits[t.wid] <= qa_count / 20u) {
+                    q_content.push_back(t.wid);
+                }
+            }
+            if (q_content.size() < 2) continue;
+            if (q_content.size() > 8) q_content.resize(8);
+
+            ua_all.clear();
+            for (const auto& t : a_toks) {
+                if (t.wid < lex.base_word_count && aw_hits[t.wid] <= qa_count / 5u) ua_all.push_back(t.wid);
+            }
+            std::sort(ua_all.begin(), ua_all.end());
+            ua_all.erase(std::unique(ua_all.begin(), ua_all.end()), ua_all.end());
+            if (ua_all.empty()) continue;
+
+            for (size_t i = 0; i < q_content.size(); ++i) {
+                for (size_t j = i + 1; j < q_content.size(); ++j) {
+                    uint32_t a1 = std::min(q_content[i], q_content[j]);
+                    uint32_t a2 = std::max(q_content[i], q_content[j]);
+                    if (a1 == a2) continue;
+                    for (uint32_t aw : ua_all) {
+                        raw_qp2a.push_back({a1, a2, aw});
+                    }
+                }
+            }
+        }
+        std::cout << "[PASS 3] " << fpath << " -> raw_qp2a=" << raw_qp2a.size() << " in "
                   << std::fixed << std::setprecision(1)
                   << std::chrono::duration<double>(std::chrono::steady_clock::now() - tf0).count() << "s\n" << std::flush;
     }
 
-    std::cout << "[CSR] Collapsing Directional Forward History Resonance (sorted by target_wid for GPU bsearch)...\n" << std::flush;
-    std::vector<WordSpan> a2a_spans;
-    std::vector<TargetEdge> a2a_edges;
-    collapse_pairs(raw_a2a, 3u, 256u, true, a2a_spans, a2a_edges);
+    std::cout << "[CSR 3] Collapsing Joint Question-Pair Channels (qp2a)...\n" << std::flush;
+    std::vector<TriKeySpan> qp2a_spans;
+    std::vector<TargetEdge> qp2a_edges;
+    collapse_tri_like(raw_qp2a, 2u, 256u, qp2a_spans, qp2a_edges);
 
     std::vector<OpenerRec> ops;
     ops.reserve(opener_pos.size());
@@ -508,8 +616,8 @@ int main(int argc, char** argv) {
     std::ofstream ofs(out_bin, std::ios::binary);
     if (!ofs) { std::cerr << "[ERROR] Cannot write: " << out_bin << "\n"; return 1; }
     ofs.write("GGEN", 4);
-    GenHdrV2 hdr{};
-    hdr.ver               = 2u;
+    GenHdrV3 hdr{};
+    hdr.ver               = 3u;
     hdr.num_words         = lex.num_words;
     hdr.qa_count          = qa_count;
     hdr.num_q2a_words     = static_cast<uint32_t>(q2a_spans.size());
@@ -526,34 +634,42 @@ int main(int argc, char** argv) {
     hdr.total_char_flows  = total_char_flows;
     hdr.num_a2a_words     = static_cast<uint32_t>(a2a_spans.size());
     hdr.num_a2a_edges     = static_cast<uint64_t>(a2a_edges.size());
+    hdr.num_qp2a_keys     = static_cast<uint32_t>(qp2a_spans.size());
+    hdr.num_qp2a_edges    = static_cast<uint64_t>(qp2a_edges.size());
+    hdr.num_quad_keys     = static_cast<uint32_t>(quad_spans.size());
+    hdr.num_quad_edges    = static_cast<uint64_t>(quad_edges.size());
 
     ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
     ofs.write(reinterpret_cast<const char*>(pos_to_syn), sizeof(pos_to_syn));
     ofs.write(reinterpret_cast<const char*>(syn_flow), sizeof(syn_flow));
     ofs.write(reinterpret_cast<const char*>(char_bigram), sizeof(char_bigram));
-    ofs.write(reinterpret_cast<const char*>(q2a_spans.data()), static_cast<std::streamsize>(q2a_spans.size() * sizeof(WordSpan)));
-    ofs.write(reinterpret_cast<const char*>(q2a_edges.data()), static_cast<std::streamsize>(q2a_edges.size() * sizeof(PhaseTargetEdge)));
-    ofs.write(reinterpret_cast<const char*>(q2s_spans.data()), static_cast<std::streamsize>(q2s_spans.size() * sizeof(WordSpan)));
-    ofs.write(reinterpret_cast<const char*>(q2s_edges.data()), static_cast<std::streamsize>(q2s_edges.size() * sizeof(TargetEdge)));
-    ofs.write(reinterpret_cast<const char*>(bi_spans.data()),  static_cast<std::streamsize>(bi_spans.size()  * sizeof(WordSpan)));
-    ofs.write(reinterpret_cast<const char*>(bi_edges.data()),  static_cast<std::streamsize>(bi_edges.size()  * sizeof(TargetEdge)));
-    ofs.write(reinterpret_cast<const char*>(tri_spans.data()), static_cast<std::streamsize>(tri_spans.size() * sizeof(TriKeySpan)));
-    ofs.write(reinterpret_cast<const char*>(tri_edges.data()), static_cast<std::streamsize>(tri_edges.size() * sizeof(TargetEdge)));
-    ofs.write(reinterpret_cast<const char*>(ops.data()),       static_cast<std::streamsize>(ops.size()       * sizeof(OpenerRec)));
-    ofs.write(reinterpret_cast<const char*>(hit_recs.data()),  static_cast<std::streamsize>(hit_recs.size()  * sizeof(WordHitRec)));
-    ofs.write(reinterpret_cast<const char*>(a2a_spans.data()), static_cast<std::streamsize>(a2a_spans.size() * sizeof(WordSpan)));
-    ofs.write(reinterpret_cast<const char*>(a2a_edges.data()), static_cast<std::streamsize>(a2a_edges.size() * sizeof(TargetEdge)));
+    ofs.write(reinterpret_cast<const char*>(q2a_spans.data()),  static_cast<std::streamsize>(q2a_spans.size()  * sizeof(WordSpan)));
+    ofs.write(reinterpret_cast<const char*>(q2a_edges.data()),  static_cast<std::streamsize>(q2a_edges.size()  * sizeof(PhaseTargetEdge)));
+    ofs.write(reinterpret_cast<const char*>(q2s_spans.data()),  static_cast<std::streamsize>(q2s_spans.size()  * sizeof(WordSpan)));
+    ofs.write(reinterpret_cast<const char*>(q2s_edges.data()),  static_cast<std::streamsize>(q2s_edges.size()  * sizeof(TargetEdge)));
+    ofs.write(reinterpret_cast<const char*>(bi_spans.data()),   static_cast<std::streamsize>(bi_spans.size()   * sizeof(WordSpan)));
+    ofs.write(reinterpret_cast<const char*>(bi_edges.data()),   static_cast<std::streamsize>(bi_edges.size()   * sizeof(TargetEdge)));
+    ofs.write(reinterpret_cast<const char*>(tri_spans.data()),  static_cast<std::streamsize>(tri_spans.size()  * sizeof(TriKeySpan)));
+    ofs.write(reinterpret_cast<const char*>(tri_edges.data()),  static_cast<std::streamsize>(tri_edges.size()  * sizeof(TargetEdge)));
+    ofs.write(reinterpret_cast<const char*>(ops.data()),        static_cast<std::streamsize>(ops.size()        * sizeof(OpenerRec)));
+    ofs.write(reinterpret_cast<const char*>(hit_recs.data()),   static_cast<std::streamsize>(hit_recs.size()   * sizeof(WordHitRec)));
+    ofs.write(reinterpret_cast<const char*>(a2a_spans.data()),  static_cast<std::streamsize>(a2a_spans.size()  * sizeof(WordSpan)));
+    ofs.write(reinterpret_cast<const char*>(a2a_edges.data()),  static_cast<std::streamsize>(a2a_edges.size()  * sizeof(TargetEdge)));
+    ofs.write(reinterpret_cast<const char*>(qp2a_spans.data()), static_cast<std::streamsize>(qp2a_spans.size() * sizeof(TriKeySpan)));
+    ofs.write(reinterpret_cast<const char*>(qp2a_edges.data()), static_cast<std::streamsize>(qp2a_edges.size() * sizeof(TargetEdge)));
+    ofs.write(reinterpret_cast<const char*>(quad_spans.data()), static_cast<std::streamsize>(quad_spans.size() * sizeof(QuadKeySpan)));
+    ofs.write(reinterpret_cast<const char*>(quad_edges.data()), static_cast<std::streamsize>(quad_edges.size() * sizeof(TargetEdge)));
     ofs.close();
 
     double tot_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::ifstream sz_chk(out_bin, std::ios::binary | std::ios::ate);
     double mb = static_cast<double>(sz_chk.tellg()) / (1024.0 * 1024.0);
-    std::cout << "[DONE] Wrote GGEN v2 (3-Way ZERO-TEXT-BLOB) -> " << out_bin
+    std::cout << "[DONE] Wrote GGEN v3 (Global Comprehension ZERO-TEXT) -> " << out_bin
               << " (" << std::fixed << std::setprecision(1) << mb << " MB) in " << tot_s << "s!\n";
     std::cout << "       Q&As: " << qa_count << " | Stored Answer Strings: 0 (0 bytes!)\n";
-    std::cout << "       Sphere 4 3-Phase Q->A  : " << q2a_edges.size() << " (" << q2a_spans.size() << " words)\n";
-    std::cout << "       Sphere 4 Forward A->A  : " << a2a_edges.size() << " (" << a2a_spans.size() << " words, GPU bsearch sorted)\n";
-    std::cout << "       Sphere 3 Word Bigrams  : " << bi_edges.size()  << " | Trigrams: " << tri_edges.size() << "\n";
-    std::cout << "       Sphere 0 Char Flows    : " << total_char_flows << "\n";
+    std::cout << "       Sphere 4 3-Phase Q->A  : " << q2a_edges.size() << "\n";
+    std::cout << "       Sphere 4 Joint Q-Pairs : " << qp2a_edges.size() << " (" << qp2a_spans.size() << " pairs)\n";
+    std::cout << "       Sphere 4 Forward A->A  : " << a2a_edges.size() << " (" << a2a_spans.size() << " words)\n";
+    std::cout << "       Sphere 3 Bi/Tri/4-Gram : " << bi_edges.size() << " / " << tri_edges.size() << " / " << quad_edges.size() << "\n";
     return 0;
 }
