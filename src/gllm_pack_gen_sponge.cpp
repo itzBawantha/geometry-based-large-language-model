@@ -128,6 +128,7 @@ struct Lexicon {
         ifs.read(reinterpret_cast<char*>(&num_words), 4);
         ifs.read(reinterpret_cast<char*>(&n_pos), 4);
         primary_pos.resize(num_words);
+        id_to_word.resize(num_words);
         word_to_id.reserve(static_cast<size_t>(num_words) * 1.2);
         std::string w;
         for (uint32_t i = 0; i < num_words; ++i) {
@@ -138,6 +139,7 @@ struct Lexicon {
             w.resize(wlen);
             ifs.read(w.data(), wlen);
             primary_pos[i] = pid;
+            id_to_word[i] = w;
             word_to_id.emplace(w, i);
         }
         gllm::append_sphere0_punct_tokens(*this);
@@ -347,25 +349,193 @@ static void collapse_tri_like(std::vector<TriRaw>& raw,
     raw.shrink_to_fit();
 }
 
+#pragma pack(push, 1)
+struct NumBinHdr {
+    uint32_t ver, num_words, qa_count, num_keys;
+    uint64_t num_edges;
+};
+#pragma pack(pop)
+
+// Pass 4: Carve Concept-Conditioned Sequential Digit-Order Pathways (`GNUM` v1)
+//   Preserves ordered Sphere-0 digit/separator chains (e.g. 2->9->9->,->7->9->2->,->4->5->8-><END>)
+//   conditioned on informative question words & Q-pairs — ZERO hardcoded whole-number static tokens!
+static bool pack_digit_order_sidecar(const Lexicon& lex,
+                                     const std::vector<std::string>& tsv_files,
+                                     const std::string& num_out_path,
+                                     std::vector<uint32_t>& qw_hits,
+                                     uint32_t& qa_count) {
+    auto tp0 = std::chrono::steady_clock::now();
+    std::vector<Lexicon::Tok> q_toks, a_toks;
+    std::vector<uint32_t> uq;
+
+    if (qa_count == 0) {
+        std::cout << "[NUM-PACK] Counting question-word document frequencies...\n" << std::flush;
+        for (const auto& fpath : tsv_files) {
+            std::ifstream ifs(fpath);
+            if (!ifs) { std::cerr << "[WARN] Cannot open: " << fpath << "\n"; continue; }
+            std::string line;
+            while (std::getline(ifs, line)) {
+                size_t tab = line.find('\t');
+                if (tab == std::string::npos) continue;
+                std::string q = line.substr(0, tab);
+                if (q.empty()) continue;
+                lex.tokenize(q, q_toks);
+                if (q_toks.empty()) continue;
+                uq.clear();
+                for (const auto& t : q_toks) uq.push_back(t.wid);
+                std::sort(uq.begin(), uq.end());
+                uq.erase(std::unique(uq.begin(), uq.end()), uq.end());
+                for (uint32_t qw : uq) qw_hits[qw]++;
+                qa_count++;
+            }
+        }
+    }
+
+    auto num_cls = gllm::build_num_class(lex);
+    std::cout << "[PASS 4] Carving Concept-Conditioned Digit-Order Pathways (`GNUM` v1)...\n" << std::flush;
+    std::vector<TriRaw> raw_num;
+    raw_num.reserve(40000000);
+    std::vector<uint32_t> q_content, keys;
+    std::vector<uint32_t> seen_run_hashes;
+
+    for (const auto& fpath : tsv_files) {
+        auto tf0 = std::chrono::steady_clock::now();
+        std::ifstream ifs(fpath);
+        if (!ifs) continue;
+        std::string line;
+        uint64_t runs_kept = 0;
+        while (std::getline(ifs, line)) {
+            size_t tab = line.find('\t');
+            if (tab == std::string::npos) continue;
+            std::string q = line.substr(0, tab);
+            std::string a = unescape_newlines(line.substr(tab + 1));
+            if (q.empty() || a.empty()) continue;
+
+            lex.tokenize(a, a_toks);
+            if (a_toks.empty()) continue;
+
+            // Extract up to 4 distinct multi-digit numeric runs from the answer in exact order
+            struct Run { size_t s, e; };
+            std::vector<Run> runs;
+            seen_run_hashes.clear();
+            for (size_t i = 0; i < a_toks.size() && runs.size() < 4; ) {
+                uint32_t w = a_toks[i].wid;
+                if (w >= num_cls.size() || num_cls[w] != gllm::kNumClsDigit) { ++i; continue; }
+                size_t s = i, e = i;
+                while (e < a_toks.size() && a_toks[e].wid < num_cls.size() &&
+                       num_cls[a_toks[e].wid] != gllm::kNumClsNone) {
+                    ++e;
+                }
+                i = e;
+                // Trim trailing ',' or '.' that terminate the clause/sentence rather than inside the number
+                while (e > s && num_cls[a_toks[e - 1].wid] == gllm::kNumClsSep) --e;
+                size_t rlen = e - s;
+                if (rlen == 0 || rlen > 24) continue;
+                bool multi_digit = (rlen >= 2) ||
+                    (a_toks[s].wid < lex.id_to_word.size() && lex.id_to_word[a_toks[s].wid].size() >= 2);
+                if (!multi_digit) continue;
+                uint32_t fh = gllm::kNumSeedHash;
+                for (size_t p = s; p < e; ++p) fh = gllm::num_hash_step(fh, a_toks[p].wid);
+                bool dup = false;
+                for (uint32_t sh : seen_run_hashes) if (sh == fh) { dup = true; break; }
+                if (dup) continue;
+                seen_run_hashes.push_back(fh);
+                runs.push_back({s, e});
+            }
+            if (runs.empty()) continue;
+
+            lex.tokenize(q, q_toks);
+            if (q_toks.empty()) continue;
+            q_content.clear();
+            for (const auto& t : q_toks) {
+                if (t.wid < lex.base_word_count && qw_hits[t.wid] <= qa_count / 20u) {
+                    q_content.push_back(t.wid);
+                }
+            }
+            std::sort(q_content.begin(), q_content.end());
+            q_content.erase(std::unique(q_content.begin(), q_content.end()), q_content.end());
+            if (q_content.empty()) continue;
+            if (q_content.size() > 8) q_content.resize(8);
+
+            keys.clear();
+            for (uint32_t qw : q_content) keys.push_back(qw);
+            for (size_t i = 0; i < q_content.size(); ++i) {
+                for (size_t j = i + 1; j < q_content.size(); ++j) {
+                    keys.push_back(gllm::qpair_num_key(q_content[i], q_content[j]));
+                }
+            }
+
+            for (const auto& r : runs) {
+                uint32_t h = gllm::kNumSeedHash;
+                for (size_t p = r.s; p < r.e; ++p) {
+                    uint32_t tw = a_toks[p].wid;
+                    for (uint32_t k : keys) raw_num.push_back({k, h, tw});
+                    h = gllm::num_hash_step(h, tw);
+                }
+                for (uint32_t k : keys) raw_num.push_back({k, h, gllm::kNumEndWid});
+                runs_kept++;
+            }
+        }
+        std::cout << "[PASS 4] " << fpath << " -> runs=" << runs_kept
+                  << ", raw_num=" << raw_num.size() << " in "
+                  << std::fixed << std::setprecision(1)
+                  << std::chrono::duration<double>(std::chrono::steady_clock::now() - tf0).count() << "s\n" << std::flush;
+    }
+
+    std::cout << "[CSR 4] Collapsing Concept-Conditioned Digit-Order Table...\n" << std::flush;
+    std::vector<TriKeySpan> num_spans;
+    std::vector<TargetEdge> num_edges;
+    collapse_tri_like(raw_num, 2u, 8u, num_spans, num_edges);
+
+    std::ofstream ofs(num_out_path, std::ios::binary);
+    if (!ofs) { std::cerr << "[ERROR] Cannot write: " << num_out_path << "\n"; return false; }
+    ofs.write("GNUM", 4);
+    NumBinHdr nh{};
+    nh.ver       = 1u;
+    nh.num_words = lex.num_words;
+    nh.qa_count  = qa_count;
+    nh.num_keys  = static_cast<uint32_t>(num_spans.size());
+    nh.num_edges = static_cast<uint64_t>(num_edges.size());
+    ofs.write(reinterpret_cast<const char*>(&nh), sizeof(nh));
+    ofs.write(reinterpret_cast<const char*>(num_spans.data()), static_cast<std::streamsize>(num_spans.size() * sizeof(TriKeySpan)));
+    ofs.write(reinterpret_cast<const char*>(num_edges.data()), static_cast<std::streamsize>(num_edges.size() * sizeof(TargetEdge)));
+    ofs.close();
+
+    std::ifstream sz_chk(num_out_path, std::ios::binary | std::ios::ate);
+    double mb = static_cast<double>(sz_chk.tellg()) / (1024.0 * 1024.0);
+    double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+    std::cout << "[DONE] Wrote GNUM v1 Digit-Order Sidecar -> " << num_out_path
+              << " (" << std::fixed << std::setprecision(1) << mb << " MB, "
+              << num_spans.size() << " keys, " << num_edges.size() << " edges) in " << secs << "s!\n";
+    return true;
+}
+
 int main(int argc, char** argv) {
     std::string lex_path = "/run/media/liveuser/GLLM_DATA/gllm_datasets/extracted/talk_index/kaikki_lexicon.bin";
     std::string out_bin  = "/run/media/liveuser/GLLM_DATA/gllm_datasets/extracted/talk_index/gllm_gen_sponge.bin";
     std::vector<std::string> tsv_files;
+    bool num_only = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--lexicon" && i + 1 < argc) lex_path = argv[++i];
         else if (a == "--out" && i + 1 < argc) out_bin = argv[++i];
         else if (a == "--tsv" && i + 1 < argc) tsv_files.push_back(argv[++i]);
+        else if (a == "--num-only") num_only = true;
     }
     if (tsv_files.empty()) {
-        std::cerr << "Usage: gllm_pack_gen_sponge --lexicon <lex> --out <bin> --tsv <file1> [--tsv <file2>...]\n";
+        std::cerr << "Usage: gllm_pack_gen_sponge --lexicon <lex> --out <bin> [--num-only] --tsv <file1> [--tsv <file2>...]\n";
         return 1;
     }
 
     auto t0 = std::chrono::steady_clock::now();
     Lexicon lex;
     if (!lex.load(lex_path)) { std::cerr << "[ERROR] Cannot load lexicon\n"; return 1; }
+    if (num_only) {
+        std::vector<uint32_t> qw_hits(lex.num_words, 0u);
+        uint32_t qa_count = 0;
+        return pack_digit_order_sidecar(lex, tsv_files, out_bin + ".gnum", qw_hits, qa_count) ? 0 : 1;
+    }
     std::cout << "[GEN-PACK v3] Loaded " << lex.num_words << " tokens. Carving Global Comprehension ZERO-TEXT sponge...\n" << std::flush;
 
     std::vector<uint32_t> aw_hits(lex.num_words, 0u);
@@ -685,5 +855,6 @@ int main(int argc, char** argv) {
     std::cout << "       Sphere 4 Joint Q-Pairs : " << qp2a_edges.size() << " (" << qp2a_spans.size() << " pairs)\n";
     std::cout << "       Sphere 4 Forward A->A  : " << a2a_edges.size() << " (" << a2a_spans.size() << " words)\n";
     std::cout << "       Sphere 3 Bi/Tri/4-Gram : " << bi_edges.size() << " / " << tri_edges.size() << " / " << quad_edges.size() << "\n";
+    pack_digit_order_sidecar(lex, tsv_files, out_bin + ".gnum", qw_hits, qa_count);
     return 0;
 }

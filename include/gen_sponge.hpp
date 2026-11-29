@@ -132,6 +132,10 @@ public:
     std::vector<GenTargetEdge>      qp2a_edges;
     std::vector<GenTriKeySpan>      quad_spans;    // Sphere-3 4-gram channels ((h1,h2) -> w4)
     std::vector<GenTargetEdge>      quad_edges;
+    std::vector<GenTriKeySpan>      num_spans;     // Concept-conditioned digit-order sidecar (`GNUM` v1)
+    std::vector<GenTargetEdge>      num_edges;
+    std::unordered_map<uint64_t, uint32_t> num_map;
+    std::vector<uint8_t>            num_cls;       // kNumClsNone / kNumClsDigit / kNumClsSep
     uint32_t                        format_ver = 1;
 
     std::unordered_map<uint64_t, uint32_t> tri_map; // ((w1<<32)|w2) -> index in tri_spans
@@ -164,6 +168,7 @@ public:
         a2a_idx.clear(); a2a_edges.clear();
         qp2a_spans.clear(); qp2a_edges.clear();
         quad_spans.clear(); quad_edges.clear();
+        num_spans.clear(); num_edges.clear(); num_map.clear(); num_cls.clear();
         format_ver = 1;
         tri_map.clear(); tri_spans.clear(); tri_edges.clear();
         opener_pos.clear(); aw_hits.clear(); log_aw_hits.clear();
@@ -299,6 +304,39 @@ public:
         acc_energy.assign(num_words, 0.0f);
         acc_mask.assign(num_words, 0u);
         start_energy.assign(num_words, 0.0f);
+        num_cls = build_num_class(lex);
+
+        // Auto-load concept-conditioned digit-order sidecar (`<path>.gnum`) if present
+        {
+            std::ifstream nifs(path + ".gnum", std::ios::binary);
+            if (nifs.good()) {
+                char nmagic[4] = {};
+                nifs.read(nmagic, 4);
+                #pragma pack(push, 1)
+                struct NumHdr { uint32_t ver, nwords, qa_c, nkeys; uint64_t nedges; };
+                #pragma pack(pop)
+                NumHdr nh{};
+                nifs.read(reinterpret_cast<char*>(&nh), sizeof(nh));
+                if (nifs && std::memcmp(nmagic, "GNUM", 4) == 0 && nh.ver == 1u && nh.nkeys > 0 && nh.nedges > 0) {
+                    num_spans.resize(nh.nkeys);
+                    nifs.read(reinterpret_cast<char*>(num_spans.data()),
+                              static_cast<std::streamsize>(num_spans.size() * sizeof(GenTriKeySpan)));
+                    num_edges.resize(nh.nedges);
+                    nifs.read(reinterpret_cast<char*>(num_edges.data()),
+                              static_cast<std::streamsize>(num_edges.size() * sizeof(GenTargetEdge)));
+                    if (nifs) {
+                        num_map.reserve(static_cast<size_t>(nh.nkeys * 1.25));
+                        for (uint32_t i = 0; i < nh.nkeys; ++i) {
+                            num_map.emplace(tri_key(num_spans[i].w1, num_spans[i].w2), i);
+                        }
+                        std::cout << "[GEN-SPONGE] Loaded GNUM v1 Digit-Order Sidecar ("
+                                  << num_spans.size() << " keys, " << num_edges.size() << " ordered edges)\n";
+                    } else {
+                        num_spans.clear(); num_edges.clear(); num_map.clear();
+                    }
+                }
+            }
+        }
 
         std::cout << "[GEN-SPONGE] Loaded ZERO-TEXT-BLOB GGEN v" << format_ver << " (" << qa_count << " Q&As, 0 stored strings!)\n";
         std::cout << "             3-Phase Q->A: " << q2a_edges.size() << " | Q-Pairs: " << qp2a_edges.size()
@@ -493,6 +531,21 @@ public:
         for (uint32_t sw : touched_starts) { start_energy[sw] = 0.0f; }
 
         std::vector<GenBeam> finished_streams;
+        // Precompute concept keys for GNUM digit-order lookup (single Q-words + Q-pairs)
+        std::vector<std::pair<uint32_t, float>> q_num_keys;
+        if (!num_map.empty()) {
+            uint32_t base_w0 = lex.base_word_count ? lex.base_word_count : num_words;
+            for (uint32_t i = 0; i < K; ++i) {
+                if (res.q_active_wids[i] < base_w0) q_num_keys.push_back({res.q_active_wids[i], 0.6f});
+            }
+            for (uint32_t i = 0; i < K && q_num_keys.size() < 88; ++i) {
+                if (res.q_active_wids[i] >= base_w0) continue;
+                for (uint32_t j = i + 1; j < K && q_num_keys.size() < 88; ++j) {
+                    if (res.q_active_wids[j] >= base_w0) continue;
+                    q_num_keys.push_back({qpair_num_key(res.q_active_wids[i], res.q_active_wids[j]), 3.5f});
+                }
+            }
+        }
 
         for (int step = 1; step < max_gen_words; ++step) {
             std::vector<GenBeam> nxt;
@@ -500,8 +553,30 @@ public:
                 if (bm.finished) { finished_streams.push_back(bm); continue; }
                 uint32_t p1 = bm.ws.back();
                 uint32_t p2 = bm.ws.size() >= 2 ? bm.ws[bm.ws.size() - 2] : kGenBOSWid;
+                uint32_t p3 = bm.ws.size() >= 3 ? bm.ws[bm.ws.size() - 3] : kGenBOSWid;
 
-                // Gather exact conditional probabilities P(nw | p2, p1) in (0, 1] -> log P <= 0 strictly!
+                // Full-window delimiter balance + completed-number check across ALL bm.ws[0..len-1]
+                uint32_t base_w = lex.base_word_count ? lex.base_word_count : num_words;
+                int open_parens = 0;
+                int open_quotes = 0;
+                bool has_emitted_num = false;
+                uint32_t cur_run = 0;
+                for (uint32_t w : bm.ws) {
+                    if (w == base_w + 8u) open_parens++;
+                    else if (w == base_w + 9u && open_parens > 0) open_parens--;
+                    else if (w == base_w + 2u) open_quotes ^= 1;
+                    uint8_t nc = w < num_cls.size() ? num_cls[w] : kNumClsNone;
+                    if (nc != kNumClsNone) {
+                        cur_run++;
+                    } else {
+                        if (cur_run >= 1) has_emitted_num = true;
+                        cur_run = 0;
+                    }
+                }
+                uint32_t cur_num_hash = kNumSeedHash;
+                bool in_number = num_context_of(bm.ws, num_cls, cur_num_hash);
+
+                // Gather exact conditional probabilities from (p2, p1) + full-window skip-trigrams (w_i, p1)
                 std::unordered_map<uint32_t, double> cand_prob;
 
                 auto it_tri = tri_map.find(tri_key(p2, p1));
@@ -523,11 +598,100 @@ public:
                     }
                 }
 
+                // Concept-conditioned digit-order lookup (`GNUM` v1)
+                std::unordered_map<uint32_t, float> num_scores;
+                float num_cont_sum = 0.0f, num_end_score = 0.0f;
+                bool can_start_num = false;
+                if (!in_number && !has_emitted_num && !q_num_keys.empty()) {
+                    for (const auto& kv : cand_prob) {
+                        if (kv.first < num_cls.size() && num_cls[kv.first] == kNumClsDigit) {
+                            can_start_num = true; break;
+                        }
+                    }
+                }
+                if (!q_num_keys.empty() && !has_emitted_num && (in_number || can_start_num)) {
+                    for (const auto& qk : q_num_keys) {
+                        auto itn = num_map.find(tri_key(qk.first, cur_num_hash));
+                        if (itn == num_map.end()) continue;
+                        const auto& ns = num_spans[itn->second];
+                        float inv_tot = 1.0f / static_cast<float>(std::max<uint32_t>(1u, ns.total_count));
+                        const GenTargetEdge* ep = num_edges.data() + ns.edge_off;
+                        for (uint32_t i = 0; i < ns.edge_cnt; ++i) {
+                            float sc = qk.second * (1.0f + 0.5f * std::log(static_cast<float>(std::max<uint32_t>(1u, ep[i].count))))
+                                     * (static_cast<float>(ep[i].count) * inv_tot);
+                            if (ep[i].target_wid == kNumEndWid) {
+                                num_end_score += sc;
+                            } else if (ep[i].target_wid < lex.num_words) {
+                                num_scores[ep[i].target_wid] += sc;
+                                num_cont_sum += sc;
+                                if (!cand_prob.count(ep[i].target_wid)) {
+                                    cand_prob[ep[i].target_wid] = in_number ? 0.08 : 0.04;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Full-window skip-trigrams (w_i, p1) for ALL i in 0..len-3
+                std::unordered_map<uint32_t, double> skip_prob;
+                if (bm.ws.size() >= 3) {
+                    for (size_t i = 0; i + 2 < bm.ws.size(); ++i) {
+                        auto it_sk = tri_map.find(tri_key(bm.ws[i], p1));
+                        if (it_sk == tri_map.end()) continue;
+                        const auto& ts = tri_spans[it_sk->second];
+                        const GenTargetEdge* ep = tri_edges.data() + ts.edge_off;
+                        double ttot = static_cast<double>(std::max<uint32_t>(1u, ts.total_count));
+                        double dist = static_cast<double>((bm.ws.size() - 1) - i);
+                        double w_dist = 1.0 / (1.0 + 0.25 * dist);
+                        uint32_t lim = std::min<uint32_t>(ts.edge_cnt, 32u);
+                        for (uint32_t j = 0; j < lim; ++j) {
+                            if (cand_prob.count(ep[j].target_wid)) {
+                                skip_prob[ep[j].target_wid] += (static_cast<double>(ep[j].count) / ttot) * w_dist;
+                            }
+                        }
+                    }
+                }
+
+                // Full-window directional a2a_fwd resonance across ALL w_0..w_{len-1}
+                std::unordered_map<uint32_t, float> full_hist;
+                if (!a2a_edges.empty()) {
+                    const double N_qa_d = static_cast<double>(std::max<uint32_t>(1u, qa_count));
+                    for (size_t i = 0; i < bm.ws.size(); ++i) {
+                        uint32_t wi = bm.ws[i];
+                        if (wi >= a2a_idx.size() || a2a_idx[wi].edge_cnt == 0 || a2a_idx[wi].total_count == 0) continue;
+                        const auto& asp = a2a_idx[wi];
+                        double inv_tot = std::log(N_qa_d / static_cast<double>(asp.total_count));
+                        double w_rec = 1.0 / (1.0 + 0.08 * static_cast<double>((bm.ws.size() - 1) - i));
+                        const GenTargetEdge* ep = a2a_edges.data() + asp.edge_off;
+                        for (uint32_t j = 0; j < asp.edge_cnt; ++j) {
+                            uint32_t tw = ep[j].target_wid;
+                            if (tw >= num_words || aw_hits[tw] == 0 || !cand_prob.count(tw)) continue;
+                            double pmi = std::log(static_cast<double>(std::max<uint32_t>(1u, ep[j].count))) + inv_tot - log_aw_hits[tw];
+                            if (pmi > 0.0) full_hist[tw] += static_cast<float>(pmi * w_rec);
+                        }
+                    }
+                }
+
                 for (const auto& kv : cand_prob) {
                     uint32_t nw = kv.first;
-                    float seq_logp = static_cast<float>(std::log(std::max(1e-9, std::min(1.0, kv.second))));
+                    double p_val = kv.second;
+                    auto itsk = skip_prob.find(nw);
+                    if (itsk != skip_prob.end() && itsk->second > 0.0) {
+                        p_val = p_val * 0.80 + std::min(itsk->second, 1.0) * 0.20;
+                    }
+                    float ns_val = 0.0f;
+                    auto itns = num_scores.find(nw);
+                    if (itns != num_scores.end()) ns_val = itns->second;
+                    if (in_number && ns_val > 0.0f && num_cont_sum > 0.0f) {
+                        double p_num = std::min(0.95, 0.45 + 0.50 * static_cast<double>(ns_val / (num_cont_sum + 2.0f)));
+                        if (p_num > p_val) p_val = p_num;
+                    } else if (!in_number && ns_val > 2.2f) {
+                        if (0.22 > p_val) p_val = 0.22;
+                    }
+                    float seq_logp = static_cast<float>(std::log(std::max(1e-9, std::min(1.0, p_val))));
                     if (nw == kGenEOSWid) {
-                        if (bm.ws.size() >= 3) {
+                        bool num_incomplete = in_number && num_cont_sum > 0.0f && num_end_score < 0.25f * num_cont_sum;
+                        if (bm.ws.size() >= 3 && open_parens == 0 && open_quotes == 0 && !num_incomplete) {
                             GenBeam fin = bm;
                             fin.score = bm.score + seq_logp;
                             fin.finished = true;
@@ -536,14 +700,34 @@ public:
                         continue;
                     }
                     if (nw >= lex.num_words) continue;
-                    // Prevent immediate 1-2 word stutter cycles
-                    if (nw == p1 || (bm.ws.size() >= 2 && nw == p2)) continue;
+                    if (nw == base_w + 9u && (open_parens == 0 || p1 == base_w + 8u)) continue;
+                    // Allow Sphere-0 digit repeats (e.g. 299, 300,000), only block 4 identical chars in a row
+                    if (nw >= base_w) {
+                        if (nw == p1 && nw == p2 && nw == p3) continue;
+                    } else {
+                        if (nw == p1 || (bm.ws.size() >= 2 && nw == p2)) continue;
+                    }
 
-                    // Pure Sphere-4 Knowledge Field attraction (drains once concept word is emitted!)
+                    // Pure Sphere-4 Knowledge Field attraction + Full-window directional resonance + GNUM digit order
                     float kf = 0.0f;
                     if (!bm.used.count(nw)) {
                         auto itk = kfield.find(nw);
                         if (itk != kfield.end()) kf = itk->second;
+                        auto ith = full_hist.find(nw);
+                        if (ith != full_hist.end() && ith->second > 0.0f) {
+                            float h = ith->second;
+                            kf += 0.25f * (h / (1.0f + 0.5f * h));
+                        }
+                    }
+                    if (in_number) {
+                        uint8_t nc = nw < num_cls.size() ? num_cls[nw] : kNumClsNone;
+                        if (ns_val > 0.0f && num_cont_sum > 0.0f) {
+                            kf += 1.45f * (ns_val / (num_cont_sum + 2.0f));
+                        } else if (num_cont_sum > 0.0f && (nc != kNumClsNone || num_end_score < 0.25f * num_cont_sum)) {
+                            seq_logp -= 6.0f;
+                        }
+                    } else if (ns_val > 2.2f) {
+                        kf += 4.2f * (ns_val / (1.0f + 0.25f * ns_val));
                     }
                     GenBeam nb;
                     nb.score = bm.score + seq_logp + kf;

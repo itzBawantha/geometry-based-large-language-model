@@ -72,6 +72,81 @@ inline bool is_sphere0_digit_wid(uint32_t wid, uint32_t base_words) {
     return wid >= base_words + 16u && wid <= base_words + 25u;
 }
 
+// -----------------------------------------------------------------------------
+// Concept-Conditioned Digit-Order Channels (`GNUM` sidecar)
+//   A number such as 299,792,458 is still emitted as ordered Sphere-0 tokens,
+//   but the packer now carves (question_word, digits_so_far) -> next_token so the
+//   ORDER of the digits is preserved per concept (light, speed, ...).
+//   Must match PTX `gpu_beam_expand_global` bit-for-bit!
+// -----------------------------------------------------------------------------
+static constexpr uint32_t kNumEndWid   = 0xFFFFFFFCu; // "number ends here" target
+static constexpr uint32_t kNumSeedHash = 0x811C9DC5u; // prefix hash of an empty number
+static constexpr uint8_t  kNumClsNone  = 0u;
+static constexpr uint8_t  kNumClsDigit = 1u;          // Sphere-0 digit or all-digit lexicon word ("000", "10")
+static constexpr uint8_t  kNumClsSep   = 2u;          // Sphere-0 ',' or '.' (only inside a number)
+
+inline uint32_t num_hash_step(uint32_t h, uint32_t wid) {
+    h ^= wid;
+    h *= 16777619u;
+    h ^= (h >> 15);
+    return h;
+}
+
+// 31-bit tagged key for unordered question word pair (q1 < q2) in `GNUM` hash table.
+// Bit 31 = 1 guarantees zero collision with single word_ids (< 2^31) and never hits 0xFFFFFFFD.
+inline uint32_t qpair_num_key(uint32_t q1, uint32_t q2) {
+    uint32_t a = q1 < q2 ? q1 : q2;
+    uint32_t b = q1 < q2 ? q2 : q1;
+    uint32_t h = (a * 2654435761u) ^ (b * 2246822519u);
+    h ^= (h >> 16);
+    h *= 2246822519u;
+    h ^= (h >> 13);
+    h |= 0x80000000u;
+    if (h == 0xFFFFFFFDu) h = 0xFFFFFFFCu;
+    return h;
+}
+
+// Builds the per-token number class table from any lexicon with id_to_word filled.
+template <typename LexT>
+inline std::vector<uint8_t> build_num_class(const LexT& lex) {
+    std::vector<uint8_t> cls(lex.num_words, kNumClsNone);
+    const uint32_t base = lex.base_word_count ? lex.base_word_count : lex.num_words;
+    for (uint32_t w = 0; w < base && w < lex.id_to_word.size(); ++w) {
+        const std::string& s = lex.id_to_word[w];
+        if (s.empty()) continue;
+        bool all_dig = true;
+        for (unsigned char c : s) if (!std::isdigit(c)) { all_dig = false; break; }
+        if (all_dig) cls[w] = kNumClsDigit;
+    }
+    if (lex.base_word_count && lex.num_words >= lex.base_word_count + kNumCharNodes) {
+        for (uint32_t d = 16u; d <= 25u; ++d) cls[lex.base_word_count + d] = kNumClsDigit;
+        cls[lex.base_word_count + char_to_node_id(',')] = kNumClsSep;
+        cls[lex.base_word_count + char_to_node_id('.')] = kNumClsSep;
+    }
+    return cls;
+}
+
+// Finds whether a token sequence currently ends inside a number and returns the
+// prefix hash of that number (digits + inner separators) so far.
+inline bool num_context_of(const std::vector<uint32_t>& ws, const std::vector<uint8_t>& cls, uint32_t& h_out) {
+    h_out = kNumSeedHash;
+    if (ws.empty()) return false;
+    size_t end = ws.size();
+    size_t s = end;
+    while (s > 0) {
+        uint32_t w = ws[s - 1];
+        uint8_t c = (w < cls.size()) ? cls[w] : kNumClsNone;
+        if (c == kNumClsNone) break;
+        --s;
+    }
+    while (s < end && cls[ws[s]] == kNumClsSep) ++s; // a number never starts with a separator
+    if (s >= end) return false;
+    uint32_t h = kNumSeedHash;
+    for (size_t i = s; i < end; ++i) h = num_hash_step(h, ws[i]);
+    h_out = h;
+    return true;
+}
+
 // Appends the 96 Sphere-0 character token slots onto a loaded Lexicon so every
 // punctuation mark, newline, and OOV numeric digit has a canonical in-bounds token ID (`base + cid`)!
 template <typename LexT>

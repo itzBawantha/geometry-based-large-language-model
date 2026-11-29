@@ -80,6 +80,7 @@ public:
     uint32_t tri_hash_size = 1u << 20, tri_hash_mask = (1u << 20) - 1u;
     uint32_t quad_hash_size = 0,       quad_hash_mask = 0;
     uint32_t qp_hash_size = 0,         qp_hash_mask = 0;
+    uint32_t num_hash_size = 0,        num_hash_mask = 0;
 
     CUmodule   mod = nullptr;
     CUfunction fn_pour = nullptr, fn_qp_pour = nullptr, fn_collect = nullptr, fn_basin = nullptr;
@@ -97,10 +98,12 @@ public:
     CUdeviceptr d_tri_ht = 0,  d_tri_spans = 0,  d_tri_edges = 0;
     CUdeviceptr d_quad_ht = 0, d_quad_spans = 0, d_quad_edges = 0;
     CUdeviceptr d_qp_ht = 0,   d_qp_spans = 0,   d_qp_edges = 0;
+    CUdeviceptr d_num_ht = 0,  d_num_spans = 0,  d_num_edges = 0, d_num_cls = 0;
     CUdeviceptr d_log_aw_hits = 0, d_primary_pos = 0;
 
     // Per-query Global Comprehension working VRAM buffers
     CUdeviceptr d_q_wids = 0, d_qpairs = 0, d_log_vp = 0;
+    CUdeviceptr d_qnum_keys = 0, d_qnum_wts = 0;
     CUdeviceptr d_acc_energy = 0, d_acc_early = 0, d_acc_mid = 0, d_acc_late = 0;
     CUdeviceptr d_acc_mask = 0, d_start_energy = 0;
     CUdeviceptr d_kfield = 0, d_kf_early = 0, d_kf_mid = 0, d_kf_late = 0;
@@ -181,8 +184,10 @@ public:
         freep(d_tri_ht);  freep(d_tri_spans);  freep(d_tri_edges);
         freep(d_quad_ht); freep(d_quad_spans); freep(d_quad_edges);
         freep(d_qp_ht);   freep(d_qp_spans);   freep(d_qp_edges);
+        freep(d_num_ht);  freep(d_num_spans);  freep(d_num_edges); freep(d_num_cls);
         freep(d_log_aw_hits); freep(d_primary_pos);
         freep(d_q_wids); freep(d_qpairs); freep(d_log_vp);
+        freep(d_qnum_keys); freep(d_qnum_wts);
         freep(d_acc_energy); freep(d_acc_early); freep(d_acc_mid); freep(d_acc_late);
         freep(d_acc_mask); freep(d_start_energy);
         freep(d_kfield); freep(d_kf_early); freep(d_kf_mid); freep(d_kf_late);
@@ -318,6 +323,11 @@ public:
         uint32_t tri_pr  = upload_hash_table(gs.tri_spans,  gs.tri_edges,  false, d_tri_ht,  d_tri_spans,  d_tri_edges,  tri_hash_size,  tri_hash_mask);
         uint32_t quad_pr = upload_hash_table(gs.quad_spans, gs.quad_edges, false, d_quad_ht, d_quad_spans, d_quad_edges, quad_hash_size, quad_hash_mask);
         uint32_t qp_pr   = upload_hash_table(gs.qp2a_spans, gs.qp2a_edges, true,  d_qp_ht,   d_qp_spans,   d_qp_edges,   qp_hash_size,   qp_hash_mask);
+        uint32_t num_pr  = upload_hash_table(gs.num_spans,  gs.num_edges,  false, d_num_ht,  d_num_spans,  d_num_edges,  num_hash_size,  num_hash_mask);
+
+        std::vector<uint8_t> ncls(num_words, kNumClsNone);
+        for (size_t w = 0; w < std::min<size_t>(num_words, gs.num_cls.size()); ++w) ncls[w] = gs.num_cls[w];
+        alloc_copy(d_num_cls, ncls.data(), ncls.size());
 
         // log_aw_hits + primary_pos
         std::vector<float> law(num_words, -1.0f);
@@ -332,6 +342,8 @@ public:
         alloc_zero(d_q_wids, 32 * 4);
         alloc_zero(d_qpairs, 64 * sizeof(GpuQPairReq));
         alloc_zero(d_log_vp, 12 * 4);
+        alloc_zero(d_qnum_keys, 128 * 4);
+        alloc_zero(d_qnum_wts,  128 * 4);
         alloc_zero(d_acc_energy,   static_cast<size_t>(num_words) * 4);
         alloc_zero(d_acc_early,    static_cast<size_t>(num_words) * 4);
         alloc_zero(d_acc_mid,      static_cast<size_t>(num_words) * 4);
@@ -378,7 +390,8 @@ public:
         ready = true;
         std::cout << "[GPU-GEN v3] Uploaded Global Comprehension Sponge to VRAM ("
                   << (static_cast<double>(vram_bytes) / (1024.0 * 1024.0))
-                  << " MB | probes tri=" << tri_pr << ", quad=" << quad_pr << ", qpair=" << qp_pr << ")\n";
+                  << " MB | probes tri=" << tri_pr << ", quad=" << quad_pr
+                  << ", qpair=" << qp_pr << ", gnum=" << num_pr << ")\n";
         return true;
     }
 
@@ -442,10 +455,33 @@ public:
             }
         }
 
+        // Build concept-conditioned digit-order probe keys (single Q-words + Q-pairs)
+        std::vector<uint32_t> h_qnum_keys;
+        std::vector<float>    h_qnum_wts;
+        if (num_hash_mask > 0) {
+            for (uint32_t i = 0; i < K && h_qnum_keys.size() < 128; ++i) {
+                if (res.q_active_wids[i] < base_w) {
+                    h_qnum_keys.push_back(res.q_active_wids[i]);
+                    h_qnum_wts.push_back(0.6f);
+                }
+            }
+            for (const auto& qp : h_qpairs) {
+                if (h_qnum_keys.size() >= 128) break;
+                h_qnum_keys.push_back(qpair_num_key(qp.q1, qp.q2));
+                h_qnum_wts.push_back(3.5f);
+            }
+        }
+        uint32_t n_qnum = static_cast<uint32_t>(h_qnum_keys.size());
+        uint32_t nhmask = num_hash_mask;
+
         CU_CHECK(cuEventRecord(ev_s, nullptr));
 
         CU_CHECK(cuMemcpyHtoD_v2(d_q_wids, res.q_active_wids.data(), K * sizeof(uint32_t)));
         CU_CHECK(cuMemcpyHtoD_v2(d_log_vp, h_log_vp, sizeof(h_log_vp)));
+        if (n_qnum > 0) {
+            CU_CHECK(cuMemcpyHtoD_v2(d_qnum_keys, h_qnum_keys.data(), n_qnum * sizeof(uint32_t)));
+            CU_CHECK(cuMemcpyHtoD_v2(d_qnum_wts,  h_qnum_wts.data(),  n_qnum * sizeof(float)));
+        }
         CU_CHECK(cuMemsetD32_v2(d_touched_cnt,   0u, 1));
         CU_CHECK(cuMemsetD32_v2(d_tstart_cnt,    0u, 1));
         CU_CHECK(cuMemsetD32_v2(d_fin_cnt,       0u, 1));
@@ -521,7 +557,10 @@ public:
                              &d_quad_ht, &qhmask, &d_quad_spans, &d_quad_edges,
                              &d_wid_to_slot, &cur_gs, &cur_qs,
                              &d_kf_early, &d_kf_mid, &d_kf_late, &d_concept_mask,
-                             &d_step_cands, &d_finished, &d_fin_cnt, &max_fin};
+                             &d_step_cands, &d_finished, &d_fin_cnt, &max_fin,
+                             &d_a2a_off, &d_a2a_cnt, &d_a2a_invtot, &d_a2a_edges, &d_log_aw_hits,
+                             &d_qnum_keys, &d_qnum_wts, &n_qnum,
+                             &d_num_ht, &nhmask, &d_num_spans, &d_num_edges, &d_num_cls};
             CU_CHECK(cuLaunchKernel(fn_expand, 28, 1, 1, 128, 1, 1, 0, nullptr, a_exp, nullptr));
 
             void* a_prn[] = {&cur_b, &cur_n, &d_step_cands, &nxt_b, &nxt_n, &d_beam_parent};
