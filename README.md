@@ -1,14 +1,14 @@
-# Geometry-Based Large Language Model (GLLM) — 3D Solid Sponge Concept Universe
+# Geometry-Based Large Language Model (GLLM) — 100% GPU Hollowing Sponge & Option A 3D Fluid Universe
 
-> **A zero-weight, 100% GPU-VRAM geometric representation of real-world 3D objects packed without overlap inside a single spherical lattice, surrounded by a solid uncarved 3D sponge.**
+> **A zero-weight, 100% GPU-native OpenGL 4.6 Compute Shader universe: 365 full-resolution colored 3D objects packed inside 19 non-overlapping manifolds, surrounded by a solid `96³` sponge, a self-organizing dynamic Outer Token Sphere (`R = 1.24`), `R̄`-weighted tunnel boring, and pure unfiltered 3D voxel fluid dynamics.**
 
 <p align="center">
-  <img src="docs/universe_solid_sponge.png" alt="GLLM 100% GPU-VRAM 3D Solid Sponge Universe with 19 Category Manifolds and 365 Full-Res Objects" width="90%" />
+  <img src="docs/universe_fluid_optionA.png" alt="GLLM 100% GPU Dynamic Outer Token Sphere, Hollowing Sponge, and Option A Pure 3D Fluid Collision on 'bite apple'" width="92%" />
 </p>
 
 ## What Is Included (Zero-Config, Ready Out of the Box)
 
-Everything loaded into GPU VRAM is bundled directly inside **one self-contained binary file**—[`data/gllm_universe_v1.bin`](data/gllm_universe_v1.bin) (**68.6 MB**)—so any fresh clone reproduces the exact same 3D scene immediately with zero external downloads:
+Everything loaded into GPU VRAM is bundled directly inside **one self-contained binary file**—[`data/gllm_universe_v1.bin`](data/gllm_universe_v1.bin) (**68.6 MB**)—so any fresh clone reproduces the exact same 3D GPU simulation immediately with zero external downloads:
 
 | Metric | Value |
 | :--- | :--- |
@@ -17,9 +17,17 @@ Everything loaded into GPU VRAM is bundled directly inside **one self-contained 
 | **3D Objects** | **365** full-resolution laser-scanned objects (**0** downsampling) |
 | **Full-Resolution 3D Points** | **5,980,160** colored surface points (`16,384` pts/scan) |
 | **Cross-Object Overlaps** | **0** (mathematically verified two-level non-overlapping packing) |
-| **Solid Uncarved Sponge** | **301,984** solid `96³` voxels filling the entire sphere outside the 19 manifolds (**0 holes**) |
-| **GPU VRAM Footprint** | **143.1 MB** pinned in OpenGL `GL_STATIC_DRAW` VBOs (~262 MiB total GPU memory, zero CPU streaming) |
+| **GPU 3D Sponge Grid** | **`96³`** (`884,736` GPU threads; `301,984` visible solid voxels + manifold fluid interiors) |
+| **Dynamic Outer Token Sphere** | **`R = 1.24`** (`2,048` GPU slots, `1,020` unique Appearance tokens dynamically migrated to spherical centroids) |
+| **Option A Pure 3D Fluid Engine** | **6 independent momentum-carrying channels** (`vec4(vx, vy, vz, mass)` per voxel, 18-neighbor conserved GPU diffusion, zero valves) |
+| **GPU VRAM Footprint** | **387.2 MB** pinned in OpenGL VBOs + Compute SSBOs (zero CPU voxel/fluid simulation) |
 | **Embedded English Annotations** | **365 / 365** human-expert descriptions (`Summary`, `Appearance`, `Material`) packed in the binary |
+
+### 4-Stage Pure GPU Pipeline
+1. **Stage 1 — Live Outer-Shell Migration (`migrate_tokens.comp`):** Streams all 365 objects' verbatim **Appearance** descriptions one by one; new words/symbols dynamically spawn above their first object and slide across `R = 1.24` toward the spherical centroid of all objects sharing them, computing pure-geometry directional concentration `R̄ = ‖mean(unit_dir)‖`.
+2. **Stage 2 — Parallel GPU Repulsion Settle (`repulse_tokens.comp`):** Nudges co-located tokens slightly apart on the outer sphere in parallel (`< 2 ms`) to form clean cortical constellations above each manifold.
+3. **Stage 3 — `R̄`-Weighted Direct GPU Boring (`emit_carve_rays.comp` + `carve_sponge.comp`):** Dispatches `884,736` parallel GPU threads to physically hollow short, direct tunnels through the solid sponge (`31,711 / 301,984 = 10.5%` hollowed; sphere-wide stopwords with `R̄ < 0.28` are suppressed purely by geometry, zero stopword lists) and widen multi-word shared fluid arteries.
+4. **Stage 4 — Option A Pure Unfiltered 3D Fluid Query (`fluid_outsum.comp` + `fluid_step.comp` + `collect_basins.comp`):** Injects up to 6 query words at their outer-sphere ports and simulates conserved 18-neighbor fluid diffusion + directional momentum through the shared hollowed sponge, lighting up multi-word collisions in hot pink/gold and ranking all 365 individual 3D object basins.
 
 ### The 19 Bundled Category Manifolds (`365` Real 3D Scans)
 `apple` (62) • `banana` (36) • `cup` (39) • `dice` (16) • `fan` (16) • `gloves` (17) • `hammer` (22) • `insole` (13) • `kettle` (12) • `laptop` (4) • `magnet` (4) • `nipple` (8) • `pan` (4) • `red_wine_glass` (21) • `scissor` (19) • `table` (24) • `umbrella` (20) • `vase` (16) • `watch` (12)
@@ -29,7 +37,7 @@ Everything loaded into GPU VRAM is bundled directly inside **one self-contained 
 ## Quickstart (3 Commands on Any Linux Machine)
 
 ### 1. Prerequisites
-- Linux with OpenGL GPU (NVIDIA recommended; works on standard desktop OpenGL 2.1+ with VBO support)
+- Linux with OpenGL 4.3+ Compute Shader GPU (NVIDIA recommended; no `nvcc` required)
 - `g++` (C++17), `SDL2`, `OpenGL` (`mesa` / NVIDIA GL), `libjpeg`
 
 ```bash
@@ -48,7 +56,7 @@ cd geometry-based-large-language-model
 ./scripts/run.sh
 ```
 
-`./scripts/run.sh` loads [`data/gllm_universe_v1.bin`](data/gllm_universe_v1.bin) straight into GPU VRAM in ~250 ms and opens the live 3D Solid Sponge Universe window.
+`./scripts/run.sh` loads [`data/gllm_universe_v1.bin`](data/gllm_universe_v1.bin) straight into GPU VRAM in ~300 ms and opens the live 3D GPU Sponge & Fluid Universe window.
 
 ---
 
@@ -56,14 +64,15 @@ cd geometry-based-large-language-model
 
 | Key / Input | Action |
 | :--- | :--- |
-| **Mouse Drag / Scroll** | Orbit 360° around the sphere / Zoom straight into any chamber |
-| **`B`** | Cycle solid sponge view: **Solid Cutaway (0 holes)** → **Full 360° Solid Translucent Sponge** → **Off** |
-| **`Left` / `Right`** | Smoothly fly through all **19** category manifolds (`apple` → `watch`) |
-| **`1`–`9`** | Jump directly to manifolds `#1`–`#9` |
-| **`0` / `R`** | Fly back out to the full Universe Sphere |
-| **`M`** | Cycle category manifolds (*Membrane + Wireframe* → *Wireframe Only* → *Off*) |
-| **`C`** | Cycle object coloring (*Normal-Shaded True RGB* → *Category-Tinted* → *3D Surface Normals*) |
-| **`L` / `Space` / `Esc`** | Toggle outer sphere shell / Auto-rotate / Quit |
+| **`[ START PIPELINE ]` / `Enter`** | Run / pause live Stage 1 (Outer Migration) → Stage 2 (Settle) → Stage 3 (Direct GPU Boring) |
+| **`[ RESET SOLID ]` / `X`** | Reset sponge back to 100% solid uncarved & wipe outer tokens on GPU |
+| **`Q:` box (click or `/`) + `[ POUR FLUID (P) ]`** | Type any words (e.g. `red apple`, `bite apple`, `pepsi cup`, `yellow banana`) to pour Option A 3D fluid |
+| **Click Top-5 Basin (`#1`–`#5`) or keys `1`–`5`** | Smoothly zoom directly onto that exact 3D scan with a golden 3D cage & verbatim Appearance text |
+| **Click any of the 19 categories** | Fly directly to that category manifold (`Left` / `Right` also cycles manifolds) |
+| **`[ ZOOM OUT (0) ]` / `0` / `R`** | Pull back out to the full Universe Sphere |
+| **`B`** | Cycle sponge view: **Hollowed Cutaway** → **Hollowed Full 360°** → **Fluid Arteries X-Ray** → **Off** |
+| **`O` / `T` / `M` / `C`** | Toggle Outer Sphere / Rays / Cycle Manifolds / Cycle RGB-Cat-Normals |
+| **`S` / `[` `]` / `Space` / `Esc`** | Single-step object / Adjust boring speed / Auto-rotate / Quit |
 
 ---
 
